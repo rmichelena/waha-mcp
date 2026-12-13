@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt
 python lab.py --test
 ```
 
-Installation downloads the pinned dependencies. The test itself uses local connections and prints eight `OK` lines on success. Run Python with assertions enabled. A Pydantic warning about the fixture's `lifespan` annotation and a warning from the simulated WAHA outage can appear during a successful run.
+Installation downloads the pinned dependencies. The test itself uses local connections and prints nine `OK` lines on success. Run Python with assertions enabled. A Pydantic warning about the fixture's `lifespan` annotation and a warning from the simulated WAHA outage can appear during a successful run.
 
 Run `python lab.py` to leave the lab running. To inspect OAuth discovery from another terminal:
 
@@ -27,7 +27,7 @@ Stop the lab before running the tests again. The bridge listens on port 8710, th
 
 Clients authenticate to the bridge using OAuth authorization code with PKCE S256. The bridge introspects the bearer token and checks issuer, audience, scope, subject, and expiry on each MCP call. Only the bridge's upstream client holds the WAHA API key. The lab generates that key in memory. A deployment can inject a private environment variable or use a secrets manager.
 
-The consent screen lists the sessions the user may authorize. The lab gives Alice session access to `demo` and `soporte`. Select one or both and choose the chats separately for each. Every option starts unchecked. Selecting a session requires at least one criterion.
+The consent screen uses the browser’s `Accept-Language` preferences for English or Spanish and defaults to English when no supported language is requested. Session, chat, and label names are shown as supplied by WAHA. The screen lists the sessions the user may authorize. The lab gives Alice session access to `demo` and `soporte`. Select one or both and choose the chats separately for each. Every option starts unchecked. Selecting a session requires at least one criterion.
 
 | Selection | Chats included |
 |---|---|
@@ -72,7 +72,7 @@ The WAHA endpoint checks the declared algorithm and HMAC-SHA512 over the origina
 
 ## Test coverage and deployment limits
 
-The suite uses the official Python MCP client for initialization, tool discovery, and message reads, and JSON-RPC for the event extension. It exercises OAuth discovery, invalid tokens and PKCE, single-use codes, multi-session consent, pagination, denied chats, chat and label updates, scoped events, callback verification, invalid signatures, retries, duplicates, renewal, cancellation, expiration, and permission changes between attempts. It also injects a partial inventory failure and checks automatic recovery.
+The suite uses the official Python MCP client for initialization, tool discovery, and message reads, and JSON-RPC for the event extension. It exercises OAuth discovery, invalid tokens and PKCE, single-use codes, multi-session consent, browser language negotiation, localized validation, pagination, denied chats, chat and label updates, scoped events, callback verification, invalid signatures, retries, duplicates, renewal, cancellation, expiration, and permission changes between attempts. It also injects a partial inventory failure and checks automatic recovery.
 
 Compatibility has been tested with the local fixtures. A real WAHA engine and a ChatGPT or Dot connection still require integration testing. The inventory budget is 30 seconds and fewer than 10,000 chats per session. Verify engine-specific metadata shapes and label support before deployment.
 

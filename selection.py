@@ -3,6 +3,63 @@
 from html import escape
 
 
+CONSENT_COPY = {
+    "en": {
+        "title": "Authorize synthetic-client",
+        "intro": "Choose the sessions this client can access as Alice.",
+        "submit": "Authorize selection",
+        "session": "Authorize {session}",
+        "all": "All permitted chats (current and future)",
+        "criteria": "Or choose any combination of the criteria below.",
+        "chats": "Individual chats",
+        "labels": "Labels (any selected label)",
+        "prefix": "Chat name begins with (one prefix per line)",
+        "error": "Select at least one valid criterion per session. Go back to update your selection.",
+    },
+    "es": {
+        "title": "Autorizar synthetic-client",
+        "intro": "Elige las sesiones que podrá consultar como Alice.",
+        "submit": "Autorizar selección",
+        "session": "Autorizar {session}",
+        "all": "Todos los chats permitidos (actuales y futuros)",
+        "criteria": "O elige cualquier combinación de los siguientes criterios.",
+        "chats": "Chats concretos",
+        "labels": "Etiquetas (cualquiera de las marcadas)",
+        "prefix": "El nombre comienza por (un prefijo por línea)",
+        "error": "Selecciona al menos un criterio válido por sesión. Vuelve a la página anterior para corregir la selección.",
+    },
+}
+
+
+def consent_language(accept_language):
+    """Choose the highest-priority supported browser language, defaulting to English."""
+    best, best_quality = "en", 0.0
+    for value in accept_language.split(","):
+        language, *parameters = value.split(";")
+        language = language.strip().lower().split("-", 1)[0]
+        if language not in CONSENT_COPY:
+            continue
+        quality = 1.0
+        for parameter in parameters:
+            key, _, raw = parameter.strip().partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    quality = float(raw)
+                except ValueError:
+                    quality = 0.0
+                break
+        if best_quality < quality <= 1.0:
+            best, best_quality = language, quality
+    return best
+
+
+def consent_document(language, title, body):
+    return (
+        f'<!doctype html><html lang="{language}"><head><meta charset="utf-8">'
+        f"<title>{escape(title)}</title></head><body>{body}</body></html>"
+    )
+
+
 def catalog(db, user, session):
     chats = dict(
         db.execute(
@@ -23,7 +80,7 @@ def catalog(db, user, session):
     return chats, labels
 
 
-def fieldset(db, user, session):
+def fieldset(db, user, session, copy):
     chats, labels = catalog(db, user, session)
     s = escape(session, quote=True)
 
@@ -33,12 +90,13 @@ def fieldset(db, user, session):
             for k, v in options.items()
         )
 
-    return f"""<fieldset><legend><label><input type="checkbox" name="session" value="{s}">Autorizar {s}</label></legend>
-    <label><input type="checkbox" name="all:{s}" value="yes">Todos los chats permitidos (actuales y futuros)</label>
-    <p>O elige cualquier combinación de los siguientes criterios.</p>
-    <strong>Chats concretos</strong><br>{boxes("chat",chats)}
-    <strong>Etiquetas (cualquiera de las marcadas)</strong><br>{boxes("label",labels)}
-    <label>El nombre comienza por (un prefijo por línea)<br><textarea name="prefix:{s}" placeholder="Opp&#10;PCC"></textarea></label></fieldset>"""
+    session_label = copy["session"].format(session=s)
+    return f"""<fieldset><legend><label><input type="checkbox" name="session" value="{s}">{session_label}</label></legend>
+    <label><input type="checkbox" name="all:{s}" value="yes">{copy["all"]}</label>
+    <p>{copy["criteria"]}</p>
+    <strong>{copy["chats"]}</strong><br>{boxes("chat", chats)}
+    <strong>{copy["labels"]}</strong><br>{boxes("label", labels)}
+    <label>{copy["prefix"]}<br><textarea name="prefix:{s}" placeholder="Opp&#10;PCC"></textarea></label></fieldset>"""
 
 
 def parse_rules(db, user, session, form):

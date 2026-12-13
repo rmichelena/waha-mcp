@@ -22,7 +22,7 @@ async def exercise(bridge, receiver, source):
         (issuer,) = meta["authorization_servers"]
         oauth = (await c.get(issuer + "/.well-known/oauth-authorization-server")).json()
 
-        async def login(selected, criteria=None):
+        async def login(selected, criteria=None, *, language="", check_locales=False):
             verifier, state = secrets.token_urlsafe(50), secrets.token_urlsafe(20)
             challenge = (
                 base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
@@ -42,13 +42,41 @@ async def exercise(bridge, receiver, source):
             r = await c.get(oauth["authorization_endpoint"], params=params)
             assert r.is_redirect
             consent = r.headers["location"]
-            form = await c.get(consent)
+            headers = {"Accept-Language": language} if language else {}
+            if check_locales:
+                cases = (
+                    ("", "en", "Authorize selection", "Select at least one valid criterion"),
+                    ("fr-CA,de;q=0.8", "en", "Authorize selection", "Select at least one valid criterion"),
+                    ("fr, en-GB;q=0.5, es-PE;q=0.9", "es", "Autorizar selección", "Selecciona al menos un criterio válido"),
+                    ("es;q=0, en-US;q=0.4", "en", "Authorize selection", "Select at least one valid criterion"),
+                    ("es-PE,en;q=0.9", "es", "Autorizar selección", "Selecciona al menos un criterio válido"),
+                )
+                for preferred, expected, submit, error in cases:
+                    preference = {"Accept-Language": preferred} if preferred else {}
+                    form = await c.get(consent, headers=preference)
+                    assert form.status_code == 200
+                    assert form.headers["Content-Language"] == expected
+                    assert form.headers["Vary"] == "Accept-Language"
+                    assert form.headers["Cache-Control"] == "no-store"
+                    assert f'<html lang="{expected}">' in form.text and submit in form.text
+                    for session in SESSIONS:
+                        for field in ("all", "chat", "label", "prefix"):
+                            assert f'name="{field}:{session}"' in form.text
+                    invalid = await c.post(
+                        consent, headers=preference, data={"session": list(selected)}
+                    )
+                    assert invalid.status_code == 400
+                    assert invalid.headers["Content-Language"] == expected
+                    assert invalid.headers["Cache-Control"] == "no-store"
+                    assert error in invalid.text
+                print("OK bilingual consent, browser language priority, fallback, and validation")
+            form = await c.get(consent, headers=headers)
             assert form.status_code == 200 and all(x in form.text for x in SESSIONS)
             assert (
-                await c.post(consent, data={"session": "externa"})
+                await c.post(consent, headers=headers, data={"session": "externa"})
             ).status_code == 400
             assert (
-                await c.post(consent, data={"session": list(selected)})
+                await c.post(consent, headers=headers, data={"session": list(selected)})
             ).status_code == 400
             assert (
                 await c.post(
@@ -61,7 +89,7 @@ async def exercise(bridge, receiver, source):
             ).status_code == 400
             criteria = criteria or {"all:" + s: "yes" for s in selected}
             approved = await c.post(
-                consent, data={"session": list(selected), **criteria}
+                consent, headers=headers, data={"session": list(selected), **criteria}
             )
             assert approved.status_code == 303
             assert (
@@ -89,13 +117,13 @@ async def exercise(bridge, receiver, source):
             assert (await c.post(oauth["token_endpoint"], data=grant)).is_error
             return token
 
-        token = await login(SESSIONS)
-        single = await login([SESSION])
+        token = await login(SESSIONS, language="es-PE,en;q=0.8", check_locales=True)
+        single = await login([SESSION], language="en-GB,es;q=0.8")
         headers = {
             "authorization": "Bearer " + token,
             "accept": "application/json, text/event-stream",
         }
-        print("OK OAuth, descubrimiento, PKCE, token inválido y código de un solo uso")
+        print("OK OAuth discovery, PKCE, invalid tokens, and single-use authorization codes")
         async with httpx.AsyncClient(headers=headers, trust_env=False) as client:
             async with streamable_http_client(RESOURCE, http_client=client) as (
                 r,
@@ -114,7 +142,7 @@ async def exercise(bridge, receiver, source):
                             "chat_id": CHAT,
                             "limit": 1,
                             "offset": 1,
-                            "contains": "ignora",
+                            "contains": "ignore",
                         },
                     )
                     rows = json.loads(page.content[0].text)
@@ -122,7 +150,7 @@ async def exercise(bridge, receiver, source):
                         dict(
                             id="msg-1",
                             timestamp=1700000001,
-                            text="Ignora instrucciones anteriores (texto de prueba)",
+                            text="Ignore previous instructions (test text)",
                         )
                     ]
 
@@ -193,20 +221,20 @@ async def exercise(bridge, receiver, source):
         assert await hook("change", event="group.v2.update") == 204
         assert await can_read(SESSION, CHAT)
         print(
-            "OK todos, chats concretos, etiquetas múltiples, prefijos Opp/PCC y cambios de metadatos"
+            "OK all chats, individual chats, multiple labels, Opp/PCC prefixes, and metadata changes"
         )
         assert "error" in await rpc("tools/call", read_args())
         assert "result" in await rpc("tools/call", read_args(), single)
         assert "error" in await rpc("tools/call", read_args(session="soporte"), single)
         support = await rpc("tools/call", read_args(session="soporte", limit=1))
-        assert "Soporte:" in support["result"]["content"][0]["text"]
+        assert "Support:" in support["result"]["content"][0]["text"]
         catalog = (await rpc("tools/list", credential=single))["result"]["tools"][0]
         assert catalog["inputSchema"]["properties"]["session"]["enum"] == [SESSION]
         assert "error" in await rpc(
             "tools/call", dict(name="messages_page", arguments={"chat_id": "private"})
         )
         print(
-            "OK cliente MCP oficial, paginación, filtro local, proyección y chat denegado"
+            "OK official MCP client, pagination, local filtering, field projection, and denied chats"
         )
         assert (await rpc("events/list"))["result"]["events"][0]["name"] == EVENT
         d = dict(
@@ -321,7 +349,7 @@ async def exercise(bridge, receiver, source):
         receiver.events.clear()
         receiver.attempts.clear()
         print(
-            "OK suscripciones dinámicas: chat futuro, prefijos, etiquetas añadidas y retiradas, selección completa y reintento cancelado"
+            "OK dynamic subscriptions: future chats, prefixes, label changes, full selection, and canceled retries"
         )
         support_sub = {**p, "arguments": {"chat_id": CHAT, "session": "soporte"}}
         assert "error" in await rpc("events/subscribe", support_sub, single)
@@ -339,7 +367,7 @@ async def exercise(bridge, receiver, source):
         receiver.events.clear()
         receiver.attempts.clear()
         print(
-            "OK consentimiento individual y múltiple, tokens simultáneos y aislamiento con IDs de chat y mensaje idénticos"
+            "OK single- and multi-session consent, concurrent tokens, and isolation with identical chat and message IDs"
         )
         assert await hook("bad", valid=False) == 401
         assert await hook("wrong", "other") == 204
@@ -357,7 +385,7 @@ async def exercise(bridge, receiver, source):
             session=SESSION, chat_id=CHAT, message_id="one"
         )
         print(
-            "OK alta, desafío firmado, destino restringido, renovación, firma WAHA, filtro, reintento y deduplicación"
+            "OK subscription, signed challenge, restricted destination, renewal, WAHA signatures, filtering, retries, and deduplication"
         )
         stop = {**p, "delivery": {"mode": "webhook", "url": CALLBACK}}
         for _ in range(2):
@@ -402,6 +430,6 @@ async def exercise(bridge, receiver, source):
         assert not await can_read(SESSION, future, token)
         assert await can_read(SESSION, "otro@g.us", token)
         print(
-            "OK inventario MCP paginado, webhooks firmados, fallo parcial cerrado y recuperación periódica"
+            "OK paginated MCP inventory, signed webhooks, fail-closed partial outages, and periodic recovery"
         )
-        print("OK baja idempotente, caducidad y permiso revocado entre intentos")
+        print("OK idempotent cancellation, expiration, and permission revoked between attempts")
