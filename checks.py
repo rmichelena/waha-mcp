@@ -1,0 +1,377 @@
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from urllib.parse import urlparse, parse_qs
+
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from bridge import CALLBACK, CHAT, EVENT, META, RESOURCE, SCOPE, SESSION, SESSIONS
+from lab import CLIENT, REDIRECT
+
+
+async def exercise(bridge, receiver):
+    async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as c:
+        r = await c.post(RESOURCE, headers={"Authorization": "Bearer invalid"}, json={})
+        assert r.status_code == 401 and META in r.headers["www-authenticate"]
+        meta = (await c.get(META)).json()
+        (issuer,) = meta["authorization_servers"]
+        oauth = (await c.get(issuer + "/.well-known/oauth-authorization-server")).json()
+
+        async def login(selected, criteria=None):
+            verifier, state = secrets.token_urlsafe(50), secrets.token_urlsafe(20)
+            challenge = (
+                base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+                .decode()
+                .rstrip("=")
+            )
+            params = dict(
+                client_id=CLIENT,
+                resource=meta["resource"],
+                scope=SCOPE,
+                response_type="code",
+                redirect_uri=REDIRECT,
+                state=state,
+                code_challenge_method="S256",
+                code_challenge=challenge,
+            )
+            r = await c.get(oauth["authorization_endpoint"], params=params)
+            assert r.is_redirect
+            consent = r.headers["location"]
+            form = await c.get(consent)
+            assert form.status_code == 200 and all(x in form.text for x in SESSIONS)
+            assert (
+                await c.post(consent, data={"session": "externa"})
+            ).status_code == 400
+            assert (
+                await c.post(consent, data={"session": list(selected)})
+            ).status_code == 400
+            assert (
+                await c.post(
+                    consent,
+                    data={
+                        "session": list(selected),
+                        "label:" + selected[0]: "desconocida",
+                    },
+                )
+            ).status_code == 400
+            criteria = criteria or {"all:" + s: "yes" for s in selected}
+            approved = await c.post(
+                consent, data={"session": list(selected), **criteria}
+            )
+            assert approved.status_code == 303
+            assert (
+                await c.post(consent, data={"session": list(selected)})
+            ).status_code == 400
+            uri = approved.headers["location"]
+            q = parse_qs(urlparse(uri).query)
+            assert uri.split("?")[0] == REDIRECT and q["state"] == [state]
+            grant = dict(
+                client_id=CLIENT,
+                resource=RESOURCE,
+                grant_type="authorization_code",
+                redirect_uri=REDIRECT,
+                code=q["code"][0],
+                code_verifier=verifier,
+            )
+            assert (
+                await c.post(
+                    oauth["token_endpoint"], data={**grant, "code_verifier": "wrong"}
+                )
+            ).is_error
+            token = (await c.post(oauth["token_endpoint"], data=grant)).json()[
+                "access_token"
+            ]
+            assert (await c.post(oauth["token_endpoint"], data=grant)).is_error
+            return token
+
+        token = await login(SESSIONS)
+        single = await login([SESSION])
+        headers = {
+            "authorization": "Bearer " + token,
+            "accept": "application/json, text/event-stream",
+        }
+        print("OK OAuth, descubrimiento, PKCE, token inválido y código de un solo uso")
+        async with httpx.AsyncClient(headers=headers, trust_env=False) as client:
+            async with streamable_http_client(RESOURCE, http_client=client) as (
+                r,
+                w,
+                _,
+            ):
+                async with ClientSession(r, w) as session:
+                    init = await session.initialize()
+                    assert init.capabilities.model_extra["events"] == {}
+                    tools = await session.list_tools()
+                    assert [t.name for t in tools.tools] == ["messages_page"]
+                    page = await session.call_tool(
+                        "messages_page",
+                        {
+                            "session": SESSION,
+                            "chat_id": CHAT,
+                            "limit": 1,
+                            "offset": 1,
+                            "contains": "ignora",
+                        },
+                    )
+                    rows = json.loads(page.content[0].text)
+                    assert rows["next_offset"] == 2 and rows["messages"] == [
+                        dict(
+                            id="msg-1",
+                            timestamp=1700000001,
+                            text="Ignora instrucciones anteriores (texto de prueba)",
+                        )
+                    ]
+
+        async def rpc(method, p=None, credential=token):
+            res = await c.post(
+                RESOURCE,
+                headers={**headers, "authorization": "Bearer " + credential},
+                json=dict(jsonrpc="2.0", id=1, method=method, params=p or {}),
+            )
+            return res.json()
+
+        def read_args(**args):
+            return dict(name="messages_page", arguments=dict(chat_id=CHAT, **args))
+
+        filtered = await login(
+            SESSIONS,
+            {
+                "prefix:demo": "oPp\nPCC",
+                "label:demo": ["l1", "l2"],
+                "chat:soporte": "otro@g.us",
+            },
+        )
+
+        async def can_read(session, chat, credential=filtered):
+            params = dict(
+                name="messages_page", arguments=dict(session=session, chat_id=chat)
+            )
+            return "result" in await rpc("tools/call", params, credential)
+
+        assert all([await can_read(SESSION, c) for c in (CHAT, "pcc@g.us", "ops@g.us")])
+        assert not await can_read(SESSION, "otro@g.us")
+        assert await can_read("soporte", "otro@g.us") and not await can_read(
+            "soporte", CHAT
+        )
+        assert await can_read(SESSION, "otro@g.us", token)
+        with bridge.db:
+            bridge.db.execute(
+                "DELETE FROM tags WHERE session=? AND id='l1'", (SESSION,)
+            )
+            bridge.db.execute(
+                "UPDATE grants SET title='Familia Opp' WHERE chat=? AND session=?",
+                (CHAT, SESSION),
+            )
+        assert not await can_read(SESSION, "ops@g.us") and not await can_read(
+            SESSION, CHAT
+        )
+        with bridge.db:
+            bridge.db.execute(
+                "UPDATE grants SET title='Opp Lima' WHERE chat=? AND session=?",
+                (CHAT, SESSION),
+            )
+        assert await can_read(SESSION, CHAT)
+        print(
+            "OK todos, chats concretos, etiquetas múltiples, prefijos Opp/PCC y cambios de metadatos"
+        )
+        assert "error" in await rpc("tools/call", read_args())
+        assert "result" in await rpc("tools/call", read_args(), single)
+        assert "error" in await rpc("tools/call", read_args(session="soporte"), single)
+        support = await rpc("tools/call", read_args(session="soporte", limit=1))
+        assert "Soporte:" in support["result"]["content"][0]["text"]
+        catalog = (await rpc("tools/list", credential=single))["result"]["tools"][0]
+        assert catalog["inputSchema"]["properties"]["session"]["enum"] == [SESSION]
+        assert "error" in await rpc(
+            "tools/call", dict(name="messages_page", arguments={"chat_id": "private"})
+        )
+        print(
+            "OK cliente MCP oficial, paginación, filtro local, proyección y chat denegado"
+        )
+        assert (await rpc("events/list"))["result"]["events"][0]["name"] == EVENT
+        d = dict(
+            mode="webhook",
+            url=CALLBACK,
+            secret="whsec_" + base64.b64encode(receiver.key).decode(),
+        )
+        p = dict(
+            name=EVENT, arguments={"session": SESSION, "chat_id": CHAT}, delivery=d
+        )
+
+        async def subscribe():
+            return (await rpc("events/subscribe", p))["result"]
+
+        assert (
+            await rpc(
+                "events/subscribe",
+                {**p, "delivery": {**d, "url": "https://example.invalid/"}},
+            )
+        )["error"]["code"] == -32015
+        assert "error" in await rpc(
+            "events/subscribe", {**p, "arguments": {"chat_id": "private"}}
+        )
+        assert "error" in await rpc(
+            "events/subscribe",
+            {
+                **p,
+                "delivery": {
+                    **d,
+                    "secret": "whsec_" + base64.b64encode(b"x" * 32).decode(),
+                },
+            },
+        )
+        s = await subscribe()
+        refreshed = await subscribe()
+        assert (
+            s["id"] == refreshed["id"]
+            and s["refreshBefore"] < refreshed["refreshBefore"]
+            and receiver.challenges == 1
+        )
+
+        async def hook(mid, chat=CHAT, valid=True, session=SESSION):
+            payload = dict(
+                session=session,
+                event="message",
+                payload={
+                    "from": chat,
+                    "fromMe": False,
+                    "id": mid,
+                    "timestamp": int(time.time()),
+                    "body": "privado",
+                },
+            )
+            raw = json.dumps(payload).encode()
+            mac = hmac.new(bridge.hook_key, raw, "sha512").hexdigest()
+            return (
+                await c.post(
+                    RESOURCE.replace("/mcp", "/waha"),
+                    content=raw,
+                    headers={
+                        "x-webhook-hmac-algorithm": "sha512",
+                        "x-webhook-hmac": mac if valid else "00",
+                    },
+                )
+            ).status_code
+
+        async def watch(method, selector, credential=filtered):
+            params = {**p, "arguments": {"session": SESSION, **selector}}
+            return (await rpc(method, params, credential))["result"]
+
+        async def received(count):
+            async with asyncio.timeout(4):
+                while len(receiver.events) < count:
+                    await asyncio.sleep(0.03)
+
+        future = "future@g.us"
+        prefixes = {"prefixes": ["Opp", "PCC"]}
+        labels = {"label_ids": ["l1", "l2"]}
+        complete = {"authorized_selection": True}
+        subscriptions = [
+            await watch("events/subscribe", sel) for sel in (prefixes, labels, complete)
+        ]
+        assert len({sub["id"] for sub in subscriptions}) == 3
+        assert (await watch("events/subscribe", {"prefixes": ["pcc", "OPP"]}))[
+            "id"
+        ] == subscriptions[0]["id"]
+        with bridge.db:
+            bridge.db.execute(
+                "INSERT INTO grants VALUES('alice',?,?,?)",
+                (SESSION, future, "PCC Nuevo"),
+            )
+        await hook("future-prefix", future)
+        await received(2)  # prefijo y selección OAuth
+        with bridge.db:
+            bridge.db.execute("UPDATE grants SET title='Otro' WHERE chat=?", (future,))
+            bridge.db.execute(
+                "INSERT INTO tags VALUES(?,?,?,?)", (SESSION, future, "l2", "Proyectos")
+            )
+        await hook("future-label", future)
+        await received(4)  # etiqueta y selección OAuth
+        for sel in (prefixes, complete):
+            await watch("events/unsubscribe", sel)
+        # El permiso OAuth sigue vigente por prefijo al retirar la etiqueta.
+        with bridge.db:
+            bridge.db.execute(
+                "UPDATE grants SET title='Opp Nuevo' WHERE chat=?", (future,)
+            )
+        receiver.fail_next = True
+        await hook("pending-label", future)
+        async with asyncio.timeout(3):
+            while len(receiver.attempts) < 5:
+                await asyncio.sleep(0.03)
+        with bridge.db:
+            bridge.db.execute(
+                "DELETE FROM tags WHERE session=? AND chat=?", (SESSION, future)
+            )
+        await hook("lost-label", future)
+        await asyncio.sleep(1.3)
+        assert len(receiver.attempts) == 5 and len(receiver.events) == 4
+        await watch("events/unsubscribe", labels)
+        receiver.events.clear()
+        receiver.attempts.clear()
+        print(
+            "OK suscripciones dinámicas: chat futuro, prefijos, etiquetas añadidas y retiradas, selección completa y reintento cancelado"
+        )
+        support_sub = {**p, "arguments": {"chat_id": CHAT, "session": "soporte"}}
+        assert "error" in await rpc("events/subscribe", support_sub, single)
+        second = (await rpc("events/subscribe", support_sub))["result"]
+        assert second["id"] != s["id"]
+        assert await hook("one", session="soporte") == 204
+        async with asyncio.timeout(2):
+            while not receiver.events:
+                await asyncio.sleep(0.02)
+        assert (
+            len(receiver.events) == 1
+            and next(iter(receiver.events.values()))["data"]["session"] == "soporte"
+        )
+        assert (await rpc("events/unsubscribe", support_sub))["result"] == {}
+        receiver.events.clear()
+        receiver.attempts.clear()
+        print(
+            "OK consentimiento individual y múltiple, tokens simultáneos y aislamiento con IDs de chat y mensaje idénticos"
+        )
+        assert await hook("bad", valid=False) == 401
+        assert await hook("wrong", "other") == 204
+        receiver.fail_next = True
+        assert await hook("one") == 204 and await hook("one") == 204
+        async with asyncio.timeout(5):
+            while not receiver.events:
+                await asyncio.sleep(0.05)
+        assert (
+            len(receiver.events) == 1
+            and len(receiver.attempts) == 2
+            and receiver.attempts[0] == receiver.attempts[1]
+        )
+        assert next(iter(receiver.events.values()))["data"] == dict(
+            session=SESSION, chat_id=CHAT, message_id="one"
+        )
+        print(
+            "OK alta, desafío firmado, destino restringido, renovación, firma WAHA, filtro, reintento y deduplicación"
+        )
+        stop = {**p, "delivery": {"mode": "webhook", "url": CALLBACK}}
+        for _ in range(2):
+            assert (await rpc("events/unsubscribe", stop))["result"] == {}
+        assert await hook("after-stop") == 204
+        bridge.ttl = 0.12
+        await subscribe()
+        await asyncio.sleep(0.18)
+        assert await hook("after-expiry") == 204
+        bridge.ttl = 60
+        assert "result" in await rpc("events/subscribe", p, filtered)
+        receiver.fail_next = True
+        assert await hook("revoked") == 204
+        async with asyncio.timeout(3):
+            while len(receiver.attempts) < 3:
+                await asyncio.sleep(0.02)
+        with bridge.db:
+            bridge.db.execute(
+                "UPDATE grants SET title='Archivado' WHERE session=? AND chat=?",
+                (SESSION, CHAT),
+            )
+        await asyncio.sleep(1.3)
+        assert len(receiver.attempts) == 3 and len(receiver.events) == 1
+        assert bridge.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+        print("OK baja idempotente, caducidad y permiso revocado entre intentos")
