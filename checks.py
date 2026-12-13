@@ -14,7 +14,7 @@ from bridge import CALLBACK, CHAT, EVENT, META, RESOURCE, SCOPE, SESSION, SESSIO
 from lab import CLIENT, REDIRECT
 
 
-async def exercise(bridge, receiver):
+async def exercise(bridge, receiver, source):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as c:
         r = await c.post(RESOURCE, headers={"Authorization": "Bearer invalid"}, json={})
         assert r.status_code == 401 and META in r.headers["www-authenticate"]
@@ -152,28 +152,45 @@ async def exercise(bridge, receiver):
             )
             return "result" in await rpc("tools/call", params, credential)
 
+        async def hook(mid, chat=CHAT, valid=True, session=SESSION, event="message"):
+            payload = dict(
+                session=session,
+                event=event,
+                payload={
+                    "from": chat,
+                    "fromMe": False,
+                    "id": mid,
+                    "timestamp": int(time.time()),
+                    "body": "privado",
+                },
+            )
+            raw = json.dumps(payload).encode()
+            mac = hmac.new(bridge.hook_key, raw, "sha512").hexdigest()
+            return (
+                await c.post(
+                    RESOURCE.replace("/mcp", "/waha"),
+                    content=raw,
+                    headers={
+                        "x-webhook-hmac-algorithm": "sha512",
+                        "x-webhook-hmac": mac if valid else "00",
+                    },
+                )
+            ).status_code
+
         assert all([await can_read(SESSION, c) for c in (CHAT, "pcc@g.us", "ops@g.us")])
         assert not await can_read(SESSION, "otro@g.us")
         assert await can_read("soporte", "otro@g.us") and not await can_read(
             "soporte", CHAT
         )
         assert await can_read(SESSION, "otro@g.us", token)
-        with bridge.db:
-            bridge.db.execute(
-                "DELETE FROM tags WHERE session=? AND id='l1'", (SESSION,)
-            )
-            bridge.db.execute(
-                "UPDATE grants SET title='Familia Opp' WHERE chat=? AND session=?",
-                (CHAT, SESSION),
-            )
+        source.members[SESSION]["l1"].clear()
+        source.chats[SESSION][CHAT] = "Familia Opp"
+        assert await hook("change", event="label.chat.deleted") == 204
         assert not await can_read(SESSION, "ops@g.us") and not await can_read(
             SESSION, CHAT
         )
-        with bridge.db:
-            bridge.db.execute(
-                "UPDATE grants SET title='Opp Lima' WHERE chat=? AND session=?",
-                (CHAT, SESSION),
-            )
+        source.chats[SESSION][CHAT] = "Opp Lima"
+        assert await hook("change", event="group.v2.update") == 204
         assert await can_read(SESSION, CHAT)
         print(
             "OK todos, chats concretos, etiquetas múltiples, prefijos Opp/PCC y cambios de metadatos"
@@ -231,31 +248,6 @@ async def exercise(bridge, receiver):
             and receiver.challenges == 1
         )
 
-        async def hook(mid, chat=CHAT, valid=True, session=SESSION):
-            payload = dict(
-                session=session,
-                event="message",
-                payload={
-                    "from": chat,
-                    "fromMe": False,
-                    "id": mid,
-                    "timestamp": int(time.time()),
-                    "body": "privado",
-                },
-            )
-            raw = json.dumps(payload).encode()
-            mac = hmac.new(bridge.hook_key, raw, "sha512").hexdigest()
-            return (
-                await c.post(
-                    RESOURCE.replace("/mcp", "/waha"),
-                    content=raw,
-                    headers={
-                        "x-webhook-hmac-algorithm": "sha512",
-                        "x-webhook-hmac": mac if valid else "00",
-                    },
-                )
-            ).status_code
-
         async def watch(method, selector, credential=filtered):
             params = {**p, "arguments": {"session": SESSION, **selector}}
             return (await rpc(method, params, credential))["result"]
@@ -276,36 +268,26 @@ async def exercise(bridge, receiver):
         assert (await watch("events/subscribe", {"prefixes": ["pcc", "OPP"]}))[
             "id"
         ] == subscriptions[0]["id"]
-        with bridge.db:
-            bridge.db.execute(
-                "INSERT INTO grants VALUES('alice',?,?,?)",
-                (SESSION, future, "PCC Nuevo"),
-            )
+        source.chats[SESSION][future] = "PCC Nuevo"
         await hook("future-prefix", future)
         await received(2)  # prefijo y selección OAuth
-        with bridge.db:
-            bridge.db.execute("UPDATE grants SET title='Otro' WHERE chat=?", (future,))
-            bridge.db.execute(
-                "INSERT INTO tags VALUES(?,?,?,?)", (SESSION, future, "l2", "Proyectos")
-            )
+        source.chats[SESSION][future] = "Otro"
+        source.members[SESSION]["l2"].add(future)
+        assert await hook("change", event="label.chat.added") == 204
         await hook("future-label", future)
         await received(4)  # etiqueta y selección OAuth
         for sel in (prefixes, complete):
             await watch("events/unsubscribe", sel)
         # El permiso OAuth sigue vigente por prefijo al retirar la etiqueta.
-        with bridge.db:
-            bridge.db.execute(
-                "UPDATE grants SET title='Opp Nuevo' WHERE chat=?", (future,)
-            )
+        source.chats[SESSION][future] = "Opp Nuevo"
+        assert await hook("change", event="group.v2.update") == 204
         receiver.fail_next = True
         await hook("pending-label", future)
         async with asyncio.timeout(3):
             while len(receiver.attempts) < 5:
                 await asyncio.sleep(0.03)
-        with bridge.db:
-            bridge.db.execute(
-                "DELETE FROM tags WHERE session=? AND chat=?", (SESSION, future)
-            )
+        source.members[SESSION]["l2"].discard(future)
+        assert await hook("change", event="label.chat.deleted") == 204
         await hook("lost-label", future)
         await asyncio.sleep(1.3)
         assert len(receiver.attempts) == 5 and len(receiver.events) == 4
@@ -366,12 +348,29 @@ async def exercise(bridge, receiver):
         async with asyncio.timeout(3):
             while len(receiver.attempts) < 3:
                 await asyncio.sleep(0.02)
-        with bridge.db:
-            bridge.db.execute(
-                "UPDATE grants SET title='Archivado' WHERE session=? AND chat=?",
-                (SESSION, CHAT),
-            )
+        source.chats[SESSION][CHAT] = "Archivado"
+        assert await hook("change", event="group.v2.update") == 204
         await asyncio.sleep(1.3)
         assert len(receiver.attempts) == 3 and len(receiver.events) == 1
         assert bridge.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+        source.fail = True
+        assert await hook("broken", event="label.upsert") == 503
+        assert not await can_read(SESSION, "otro@g.us", token)
+        source.fail = False
+        del source.chats[SESSION][future]
+        source.labels[SESSION]["l2"] = "Renombrada"
+        async with asyncio.timeout(5):
+            while SESSION not in bridge.inventory.updated:
+                await asyncio.sleep(0.05)
+        assert (
+            bridge.db.execute(
+                "SELECT name FROM tags WHERE session=? AND id='l2'", (SESSION,)
+            ).fetchone()[0]
+            == "Renombrada"
+        )
+        assert not await can_read(SESSION, future, token)
+        assert await can_read(SESSION, "otro@g.us", token)
+        print(
+            "OK inventario MCP paginado, webhooks firmados, fallo parcial cerrado y recuperación periódica"
+        )
         print("OK baja idempotente, caducidad y permiso revocado entre intentos")

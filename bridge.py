@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 
 import httpx
+from inventory import Inventory
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from starlette.applications import Starlette
@@ -153,12 +154,13 @@ class Bridge:
         self.api_key, self.hook_key, self.ttl = api_key, hook_key, ttl
         self.tls = ssl.create_default_context(cafile=cert)
         self.lock = asyncio.Lock()
+        self.inventory = Inventory(self.db, UPSTREAM, api_key, SESSIONS)
 
     def sessions(self, owner):
         return [
             row[0]
             for row in self.db.execute(
-                "SELECT DISTINCT c.session FROM consents c JOIN grants g USING(user,session) WHERE c.owner=? ORDER BY c.session",
+                "SELECT DISTINCT c.session FROM consents c JOIN eligible g USING(user,session) WHERE c.owner=? ORDER BY c.session",
                 (owner,),
             )
         ]
@@ -171,7 +173,7 @@ class Bridge:
 
     def allowed(self, owner, session, chat):
         return self.db.execute(
-            """SELECT g.title FROM consents c JOIN grants g USING(user,session) JOIN rules r USING(owner,session)
+            """SELECT g.title FROM consents c JOIN eligible g USING(user,session) JOIN rules r USING(owner,session)
             WHERE c.owner=? AND c.session=? AND g.chat=? AND (
               r.kind='all' OR (r.kind='chat' AND g.chat=r.value)
               OR (r.kind='prefix' AND instr(casefold(g.title),r.value)=1)
@@ -408,7 +410,20 @@ class Bridge:
             return Response(status_code=401)
         try:
             event = json.loads(raw)
-            if event["event"] != "message" or event["session"] not in SESSIONS:
+            if event["session"] not in SESSIONS:
+                return Response(status_code=204)
+            if event["event"] in {
+                "label.upsert",
+                "label.deleted",
+                "label.chat.added",
+                "label.chat.deleted",
+                "group.v2.update",
+                "group.v2.join",
+                "group.v2.leave",
+            }:
+                ok = await self.inventory.refresh(event["session"])
+                return Response(status_code=204 if ok else 503)
+            if event["event"] != "message":
                 return Response(status_code=204)
             m = event["payload"]
             if m["fromMe"] is not False:
@@ -419,6 +434,12 @@ class Bridge:
             stamp = utc(m["timestamp"])
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
             return Response(status_code=400)
+        if not self.db.execute(
+            "SELECT 1 FROM inventory_chats JOIN fresh_sessions USING(session) WHERE session=? AND chat=? AND until>unixepoch('now')",
+            (event["session"], chat),
+        ).fetchone():
+            if not await self.inventory.refresh(event["session"]):
+                return Response(status_code=503)
         async with self.lock:
             with self.db:
                 source = digest(event["session"], chat, mid)
@@ -460,7 +481,8 @@ class Bridge:
                         "DELETE FROM jobs WHERE sub NOT IN (SELECT id FROM subs)"
                     )
                 job = self.db.execute(
-                    "SELECT * FROM jobs WHERE due<=? ORDER BY due,rowid LIMIT 1", (now,)
+                    "SELECT j.* FROM jobs j JOIN subs s ON s.id=j.sub JOIN fresh_sessions f ON f.session=s.session WHERE j.due<=? AND f.until>unixepoch('now') ORDER BY j.due,j.rowid LIMIT 1",
+                    (now,),
                 ).fetchone()
                 if job:
                     attempt = job["attempts"] + 1
@@ -587,10 +609,14 @@ class Bridge:
     def app(self):
         @asynccontextmanager
         async def lifespan(app):
+            sync = asyncio.create_task(self.inventory.run())
             task = asyncio.create_task(self.worker())
             try:
                 yield
             finally:
+                sync.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sync
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task

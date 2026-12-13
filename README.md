@@ -1,6 +1,6 @@
 # waha-mcp
 
-Un servicio ASGI atiende `POST /mcp` y `POST /waha` en el puerto 8710. Su cliente MCP llama a una única herramienta del servidor oficial de WAHA. La aplicación de laboratorio incorpora tres dependencias simuladas en otros puertos de loopback. Todos los mensajes, permisos y secretos son sintéticos.
+Un servicio ASGI atiende `POST /mcp` y `POST /waha` en el puerto 8710. Su cliente MCP consulta mensajes y sincroniza el inventario mediante herramientas de lectura del MCP oficial de WAHA. La aplicación de laboratorio incorpora tres dependencias simuladas en otros puertos de loopback. Todos los mensajes, permisos y secretos son sintéticos.
 
 ## Ejecutar y comprobar
 
@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt
 python lab.py --test
 ```
 
-La instalación descarga las dependencias fijadas. La prueba posterior usa exclusivamente conexiones locales y tarda unos segundos. Un resultado correcto termina con siete líneas `OK` y código de salida cero. Ejecútela con el intérprete normal (sin `-O`, que desactiva las aserciones). El SDK puede emitir una advertencia de Pydantic acerca de la anotación `lifespan` del simulador.
+La instalación descarga las dependencias fijadas. La prueba posterior usa exclusivamente conexiones locales y tarda unos segundos. Un resultado correcto termina con ocho líneas `OK` y código de salida cero. Ejecútela con el intérprete normal (sin `-O`, que desactiva las aserciones). El SDK puede emitir una advertencia de Pydantic acerca de la anotación `lifespan` del simulador.
 
 Para mantener el laboratorio en marcha, ejecute `python lab.py`. Desde otra terminal, `curl -s http://127.0.0.1:8710/.well-known/oauth-protected-resource/mcp` devuelve los metadatos del recurso. Detenga el laboratorio antes de lanzar la prueba automática. El cliente preinscrito se llama `synthetic-client` y su URI de retorno es `http://127.0.0.1:8714/return`. La prueba intercepta la redirección, verifica el estado y canjea el código. Las claves aleatorias y el certificado local se generan en cada ejecución.
 
@@ -41,7 +41,14 @@ Cada sesión tiene su propio panel de consentimiento. Primero marca la sesión y
 
 Los demás filtros se combinan por unión. Elegir dos etiquetas permite un chat con cualquiera de ellas; las etiquetas se guardan por ID dentro de su sesión. Los chats concretos se guardan por ID y siguen autorizados si se renombran. El filtro de texto compara el comienzo literal del nombre sin distinguir mayúsculas y minúsculas. Para proyectos, introduce `Opp` y `PCC` en dos líneas. No se busca en el cuerpo de los mensajes. Se puede seguir un chat concreto o un filtro dinámico dentro de la selección autorizada.
 
-El laboratorio representa los nombres y etiquetas actuales de WAHA en un catálogo SQLite sintético. Se consultan al leer, suscribirse, encolar y reintentar. Los tests cambian el catálogo, verifican que se pierde acceso al quitar una etiqueta o renombrar un chat y comprueban que un evento pendiente deja de entregarse. Para producción falta conectar este catálogo con los metadatos del motor WAHA elegido, validar disponibilidad de etiquetas, reconciliar cambios y denegar el acceso dinámico cuando no se pueda confirmar información vigente. [Etiquetas y eventos de WAHA](https://waha.devlike.pro/docs/how-to/labels/).
+### Sincronización del inventario
+
+El puente consulta por sesión `chats-list` (páginas de 100), `labels-get-all` y `labels-get-chats-by-label`. Reemplaza los chats, nombres, etiquetas y asociaciones en una transacción SQLite. La sincronización respeta los permisos por chat o sesión que administra el servidor. En el laboratorio Alice tiene permisos de sesión sobre dos cuentas sintéticas. Los clientes externos solo ven su selección OAuth.
+
+Hay una carga inicial y una reconciliación cada 60 segundos. Los webhooks firmados `label.upsert`, `label.deleted`, `label.chat.added`, `label.chat.deleted` y los de grupos `group.v2.update/join/leave` adelantan la actualización. Un mensaje de un chat desconocido también dispara una consulta del inventario. Un cambio sin webhook se refleja en la siguiente reconciliación correcta. Durante una actualización o un fallo de inventario se bloquea la consulta de esa sesión y las entregas pendientes esperan su recuperación o expiración. El webhook devuelve 503 si necesita actualizar y WAHA falla.
+
+El laboratorio apunta exclusivamente al simulador local. Las pruebas cambian el estado del WAHA simulado, fuerzan paginación, ejercitan altas, bajas y cambios de nombre o etiqueta, y provocan un fallo parcial seguido de recuperación automática. Para producción queda validar los formatos del motor elegido, su soporte para etiquetas y los límites de escala (30 segundos por carga, menos de 10 000 chats por sesión). [Etiquetas y eventos de WAHA](https://waha.devlike.pro/docs/how-to/labels/).
+
 
 ## Suscribirse al filtro completo
 
@@ -70,7 +77,7 @@ Los ID de etiquetas del ejemplo pertenecen al catálogo sintético de esa sesió
 
 ## Fuentes y licencia
 
-- Referencia de WAHA Core en la rama `core`, commit `985aa2de9cadd2eb9320418b669da98ed69fba30`. El controlador monta `/mcp`; el servicio construye su transporte y registra las herramientas. La herramienta `chats-get-messages` recibe sesión, chat y paginación y devuelve un bloque de texto JSON con `status` y `response`. El puente consume ese contrato por MCP. El simulador reproduce solo esa operación para la prueba. [Servidor MCP](https://github.com/devlikeapro/waha/tree/985aa2de9cadd2eb9320418b669da98ed69fba30/src/apps/mcp) · [Herramienta oficial](https://github.com/devlikeapro/waha/blob/985aa2de9cadd2eb9320418b669da98ed69fba30/src/apps/mcp/tools/chats.tools.ts) · [Licencia Apache 2.0](https://github.com/devlikeapro/waha/blob/985aa2de9cadd2eb9320418b669da98ed69fba30/LICENSE).
+- Referencia de WAHA Core en la rama `core`, commit `985aa2de9cadd2eb9320418b669da98ed69fba30`. El controlador monta `/mcp`; el servicio construye su transporte y registra las herramientas. La herramienta `chats-get-messages` recibe sesión, chat y paginación y devuelve un bloque de texto JSON con `status` y `response`. El puente consume ese contrato por MCP. El simulador reproduce esa operación y las tres herramientas de inventario. [Servidor MCP](https://github.com/devlikeapro/waha/tree/985aa2de9cadd2eb9320418b669da98ed69fba30/src/apps/mcp) · [Herramienta oficial](https://github.com/devlikeapro/waha/blob/985aa2de9cadd2eb9320418b669da98ed69fba30/src/apps/mcp/tools/chats.tools.ts) · [Licencia Apache 2.0](https://github.com/devlikeapro/waha/blob/985aa2de9cadd2eb9320418b669da98ed69fba30/LICENSE).
 - El ZIP distribuye el código original del prototipo bajo Apache 2.0 y contiene su texto en `LICENSE`. WAHA permanece como dependencia de protocolo. Las dependencias Python se instalan con sus propias licencias.
 - [Configuración del MCP oficial](https://waha.devlike.pro/docs/apps/mcp/) · [HMAC de webhooks WAHA](https://waha.devlike.pro/docs/how-to/events/#hmac-authentication) · [OAuth de ChatGPT](https://developers.openai.com/apps-sdk/build/auth/) · [MCP Events y entrega firmada](https://developers.openai.com/plugins/build/mcp-events).
 

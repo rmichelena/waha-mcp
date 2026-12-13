@@ -6,15 +6,18 @@ from html import escape
 def catalog(db, user, session):
     chats = dict(
         db.execute(
-            "SELECT chat,title FROM grants WHERE user=? AND session=? ORDER BY title",
+            "SELECT chat,title FROM eligible WHERE user=? AND session=? ORDER BY title",
             (user, session),
         )
     )
     labels = dict(
         db.execute(
-            """SELECT DISTINCT l.id,l.name FROM tags l JOIN grants g USING(session,chat)
-                                WHERE g.user=? AND l.session=? ORDER BY l.name""",
-            (user, session),
+            """SELECT DISTINCT l.id,l.name FROM tags l JOIN eligible g USING(session,chat)
+                                WHERE g.user=? AND l.session=?
+               UNION SELECT l.id,l.name FROM inventory_labels l JOIN session_access a USING(session)
+               JOIN fresh_sessions f USING(session) WHERE a.user=? AND l.session=? AND f.until>unixepoch('now')
+               ORDER BY 2""",
+            (user, session, user, session),
         )
     )
     return chats, labels

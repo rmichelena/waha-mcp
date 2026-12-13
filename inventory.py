@@ -1,0 +1,156 @@
+"""Instantáneas de metadatos del MCP oficial, aisladas por sesión."""
+
+import asyncio
+import json
+import logging
+import time
+
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+
+def chat_id(value):
+    if isinstance(value, dict):
+        value = value.get("_serialized")
+    if not isinstance(value, str) or not value:
+        raise ValueError("invalid chat id")
+    return value
+
+
+class Inventory:
+    def __init__(self, db, url, key, sessions):
+        self.db, self.url, self.key = db, url, key
+        self.locks = {session: asyncio.Lock() for session in sessions}
+        self.updated = {}
+        self.interval = 60
+        self.page_size = 100
+        db.executescript("""
+          CREATE TABLE IF NOT EXISTS inventory_chats(session TEXT,chat TEXT,title TEXT NOT NULL,PRIMARY KEY(session,chat));
+          CREATE TABLE IF NOT EXISTS inventory_labels(session TEXT,id TEXT,name TEXT NOT NULL,PRIMARY KEY(session,id));
+          CREATE TABLE IF NOT EXISTS session_access(user TEXT,session TEXT,PRIMARY KEY(user,session));
+          CREATE TABLE IF NOT EXISTS fresh_sessions(session TEXT PRIMARY KEY, until REAL);
+          DELETE FROM fresh_sessions;
+          CREATE VIEW IF NOT EXISTS eligible AS
+            SELECT DISTINCT a.user,i.session,i.chat,i.title FROM inventory_chats i
+            JOIN (SELECT user,session,chat FROM grants UNION ALL SELECT user,session,NULL FROM session_access) a
+            ON a.session=i.session AND (a.chat IS NULL OR a.chat=i.chat)
+            JOIN fresh_sessions f ON f.session=i.session AND f.until>unixepoch('now');
+        """)
+
+    async def rows(self, api, tool, **args):
+        result = await api.call_tool(tool, args)
+        if result.isError:
+            raise ValueError("tool failed")
+        envelope = json.loads(result.content[0].text)
+        rows = json.loads(envelope["response"])
+        if envelope["status"] != 200 or not isinstance(rows, list):
+            raise ValueError("invalid inventory")
+        return rows
+
+    async def snapshot(self, session):
+        chats, tags = {}, []
+        async with httpx.AsyncClient(
+            headers={"X-Api-Key": self.key}, trust_env=False
+        ) as client:
+            async with streamable_http_client(self.url, http_client=client) as (
+                r,
+                w,
+                _,
+            ):
+                async with ClientSession(r, w) as api:
+                    await api.initialize()
+                    for offset in range(0, 10000, self.page_size):
+                        rows = await self.rows(
+                            api,
+                            "chats-list",
+                            session=session,
+                            offset=offset,
+                            limit=self.page_size,
+                        )
+                        for row in rows:
+                            cid, title = chat_id(row["id"]), row.get("name")
+                            if (
+                                not isinstance(cid, str)
+                                or not cid
+                                or cid in chats
+                                or (title is not None and not isinstance(title, str))
+                            ):
+                                raise ValueError("invalid chat")
+                            chats[cid] = title or ""
+                        if len(rows) < self.page_size:
+                            break
+                    else:
+                        raise ValueError("chat limit exceeded")
+                    labels = await self.rows(api, "labels-get-all", session=session)
+                    for label in labels:
+                        lid, name = label["id"], label["name"]
+                        if (
+                            not isinstance(lid, str)
+                            or not lid
+                            or not isinstance(name, str)
+                        ):
+                            raise ValueError("invalid label")
+                        members = await self.rows(
+                            api,
+                            "labels-get-chats-by-label",
+                            session=session,
+                            labelId=lid,
+                        )
+                        for member in members:
+                            cid = chat_id(
+                                member["id"] if isinstance(member, dict) else member
+                            )
+                            if cid in chats:
+                                tags.append((session, cid, lid, name))
+        return chats, tags, [(session, l["id"], l["name"]) for l in labels]
+
+    async def refresh(self, session):
+        async with self.locks[session]:
+            with self.db:
+                self.db.execute(
+                    "DELETE FROM fresh_sessions WHERE session=?", (session,)
+                )
+            try:
+                async with asyncio.timeout(30):
+                    chats, tags, labels = await self.snapshot(session)
+                with self.db:
+                    self.db.execute(
+                        "DELETE FROM inventory_chats WHERE session=?", (session,)
+                    )
+                    self.db.execute(
+                        "DELETE FROM inventory_labels WHERE session=?", (session,)
+                    )
+                    self.db.executemany(
+                        "INSERT INTO inventory_labels VALUES(?,?,?)", labels
+                    )
+                    self.db.execute("DELETE FROM tags WHERE session=?", (session,))
+                    self.db.executemany(
+                        "INSERT INTO inventory_chats VALUES(?,?,?)",
+                        [(session, c, t) for c, t in chats.items()],
+                    )
+                    self.db.executemany(
+                        "INSERT OR IGNORE INTO tags VALUES(?,?,?,?)", tags
+                    )
+                    self.db.execute(
+                        "INSERT INTO fresh_sessions VALUES(?,?)",
+                        (session, time.time() + 2 * self.interval + 1),
+                    )
+                self.updated[session] = time.monotonic()
+                return True
+            except Exception:
+                logging.getLogger(__name__).warning("WAHA inventory unavailable")
+                self.updated.pop(session, None)
+                return False
+
+    async def run(self):
+        while True:
+            await asyncio.gather(
+                *(
+                    self.refresh(s)
+                    for s in self.locks
+                    if time.monotonic() - self.updated.get(s, float("-inf"))
+                    >= self.interval
+                )
+            )
+            await asyncio.sleep(min(2, self.interval))

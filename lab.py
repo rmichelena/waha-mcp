@@ -77,7 +77,7 @@ class IdentityFixture:
         available = {
             r[0]
             for r in self.db.execute(
-                "SELECT DISTINCT session FROM grants WHERE user='alice'"
+                "SELECT DISTINCT session FROM eligible WHERE user='alice'"
             )
         }
         if req.method == "GET":
@@ -171,14 +171,47 @@ class IdentityFixture:
         )
 
 
-def fake_waha(api_key):
+class FakeCatalog:
+    def __init__(self):
+        self.chats = {s: dict(FIXTURES) for s in SESSIONS}
+        self.labels = {s: {"l1": "Trabajo", "l2": "Proyectos"} for s in SESSIONS}
+        self.members = {s: {"l1": {"ops@g.us"}, "l2": {"pcc@g.us"}} for s in SESSIONS}
+        self.fail = False
+
+
+def fake_waha(api_key, source):
     mcp = FastMCP("WAHA fixture", stateless_http=True, json_response=True)
+
+    def envelope(rows):
+        return json.dumps(dict(status=200, response=json.dumps(rows)))
+
+    @mcp.tool(name="chats-list")
+    def chats(session: str, offset: int, limit: int):
+        return envelope(
+            [dict(id=c, name=t) for c, t in sorted(source.chats[session].items())][
+                offset : offset + limit
+            ]
+        )
+
+    @mcp.tool(name="labels-get-all")
+    def labels(session: str):
+        return envelope([dict(id=k, name=v) for k, v in source.labels[session].items()])
+
+    @mcp.tool(name="labels-get-chats-by-label")
+    def members(session: str, labelId: str):
+        if source.fail:
+            return json.dumps(dict(status=503, response="[]"))
+        return envelope([dict(id=c) for c in source.members[session].get(labelId, ())])
 
     @mcp.tool(name="chats-get-messages")
     def messages(
         session: str, chatId: str, limit: int, offset: int, downloadMedia: bool
     ):
-        if session not in SESSIONS or chatId not in FIXTURES or downloadMedia:
+        if (
+            session not in SESSIONS
+            or chatId not in source.chats[session]
+            or downloadMedia
+        ):
             raise ValueError("unexpected arguments")
         rows = [
             dict(
@@ -215,7 +248,10 @@ def fake_waha(api_key):
                     if not msg.get("more_body"):
                         break
                 data = json.loads(chunks)
-                if data.get("method") == "tools/call":
+                if (
+                    data.get("method") == "tools/call"
+                    and data["params"]["name"] == "chats-get-messages"
+                ):
                     args = data["params"]["arguments"]
                     if args.pop("_data", None) is not False:
                         return await JSONResponse({}, 400)(scope, receive, send)
@@ -314,22 +350,18 @@ async def run(test=False):
             secrets.token_bytes(32),
             cert,
         )
+        source = FakeCatalog()
         with bridge.db:
             bridge.db.executemany(
-                "INSERT INTO grants VALUES('alice',?,?,?)",
-                [(s, c, t) for s in SESSIONS for c, t in FIXTURES.items()],
+                "INSERT INTO session_access VALUES('alice',?)", [(s,) for s in SESSIONS]
             )
-        with bridge.db:
-            bridge.db.executemany(
-                "INSERT INTO tags VALUES(?,?,?,?)",
-                [(s, "ops@g.us", "l1", "Trabajo") for s in SESSIONS]
-                + [(s, "pcc@g.us", "l2", "Proyectos") for s in SESSIONS],
-            )
+        if test:
+            bridge.inventory.page_size = 2
         identity.db = bridge.db
         apps = [
             bridge.app(),
             identity.app(),
-            fake_waha(bridge.api_key),
+            fake_waha(bridge.api_key, source),
             Starlette(routes=[Route("/events", receiver.handle, methods=["POST"])]),
         ]
         servers = [
@@ -353,7 +385,10 @@ async def run(test=False):
             if test:
                 from checks import exercise
 
-                await exercise(bridge, receiver)
+                async with asyncio.timeout(10):
+                    while len(bridge.inventory.updated) < len(SESSIONS):
+                        await asyncio.sleep(0.02)
+                await exercise(bridge, receiver, source)
             else:
                 print("MCP de laboratorio en " + RESOURCE, flush=True)
                 await asyncio.gather(*tasks)
