@@ -1,4 +1,4 @@
-"""Consentimiento por sesión sobre un catálogo de metadatos autorizado."""
+"""Per-session consent over metadata the user is allowed to see."""
 
 from html import escape
 
@@ -29,7 +29,7 @@ def fieldset(db, user, session):
 
     def boxes(field, options):
         return "".join(
-            f'<label><input type="checkbox" name="{field}:{s}" value="{escape(k,quote=True)}">{escape(v)}</label><br>'
+            f'<label><input type="checkbox" name="{field}:{s}" value="{escape(k,quote=True)}">{escape(v)} (<code>{escape(k)}</code>)</label><br>'
             for k, v in options.items()
         )
 

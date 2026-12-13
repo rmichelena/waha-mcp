@@ -257,6 +257,32 @@ async def exercise(bridge, receiver, source):
                 while len(receiver.events) < count:
                     await asyncio.sleep(0.03)
 
+        from datetime import datetime
+
+        old_key = receiver.key
+        receiver.key = secrets.token_bytes(32)
+        rotated = {
+            **p,
+            "ttlMs": 15000,
+            "delivery": {
+                **d,
+                "secret": "whsec_" + base64.b64encode(receiver.key).decode(),
+            },
+        }
+        start = time.time()
+        lease = (await rpc("events/subscribe", rotated))["result"]
+        assert (
+            lease["id"] == s["id"]
+            and start + 14
+            < datetime.fromisoformat(lease["refreshBefore"]).timestamp()
+            <= time.time() + 15
+        )
+        receiver.key = old_key
+        await hook("rotation")
+        await received(1)
+        receiver.events.clear()
+        receiver.attempts.clear()
+        await subscribe()
         future = "future@g.us"
         prefixes = {"prefixes": ["Opp", "PCC"]}
         labels = {"label_ids": ["l1", "l2"]}
@@ -270,15 +296,15 @@ async def exercise(bridge, receiver, source):
         ] == subscriptions[0]["id"]
         source.chats[SESSION][future] = "PCC Nuevo"
         await hook("future-prefix", future)
-        await received(2)  # prefijo y selección OAuth
+        await received(2)  # prefix and OAuth selection subscriptions
         source.chats[SESSION][future] = "Otro"
         source.members[SESSION]["l2"].add(future)
         assert await hook("change", event="label.chat.added") == 204
         await hook("future-label", future)
-        await received(4)  # etiqueta y selección OAuth
+        await received(4)  # label and OAuth selection subscriptions
         for sel in (prefixes, complete):
             await watch("events/unsubscribe", sel)
-        # El permiso OAuth sigue vigente por prefijo al retirar la etiqueta.
+        # The name prefix still grants OAuth access after the label is removed.
         source.chats[SESSION][future] = "Opp Nuevo"
         assert await hook("change", event="group.v2.update") == 204
         receiver.fail_next = True
@@ -355,6 +381,11 @@ async def exercise(bridge, receiver, source):
         assert bridge.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
         source.fail = True
         assert await hook("broken", event="label.upsert") == 503
+        assert "error" in await rpc("tools/call", read_args())
+        assert "error" in await rpc("events/subscribe", {**p, "ttlMs": 0}, single)
+        assert "result" in await rpc(
+            "events/unsubscribe", {**p, "arguments": {"chat_id": CHAT}}, single
+        )
         assert not await can_read(SESSION, "otro@g.us", token)
         source.fail = False
         del source.chats[SESSION][future]

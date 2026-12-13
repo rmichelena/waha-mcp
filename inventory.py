@@ -1,4 +1,4 @@
-"""Instantáneas de metadatos del MCP oficial, aisladas por sesión."""
+"""Per-session metadata snapshots from the official WAHA MCP server."""
 
 import asyncio
 import json
@@ -65,6 +65,9 @@ class Inventory:
                             api,
                             "chats-list",
                             session=session,
+                            merge=False,
+                            sortBy="id",
+                            sortOrder="asc",
                             offset=offset,
                             limit=self.page_size,
                         )

@@ -1,4 +1,4 @@
-"""Puente de laboratorio. Todos los destinos son constantes de loopback."""
+"""Local lab bridge with fixed loopback destinations."""
 
 import asyncio
 import base64
@@ -151,6 +151,9 @@ class Bridge:
             r["name"] for r in self.db.execute("PRAGMA table_info(subs)")
         }:
             self.db.execute("ALTER TABLE subs ADD COLUMN selector TEXT")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS rotating_keys(sub TEXT PRIMARY KEY, key BLOB, until REAL)"
+        )
         self.api_key, self.hook_key, self.ttl = api_key, hook_key, ttl
         self.tls = ssl.create_default_context(cafile=cert)
         self.lock = asyncio.Lock()
@@ -165,9 +168,15 @@ class Bridge:
             )
         ]
 
+    def default_session(self, owner):
+        rows = self.db.execute(
+            "SELECT session FROM consents WHERE owner=? LIMIT 2", (owner,)
+        ).fetchall()
+        return rows[0][0] if len(rows) == 1 else None
+
     def target(self, owner, args):
         available = self.sessions(owner)
-        selected = args.get("session", available[0] if len(available) == 1 else None)
+        selected = args.get("session", self.default_session(owner))
         require(isinstance(selected, str) and selected in available)
         return selected
 
@@ -234,7 +243,7 @@ class Bridge:
             "type": "string",
             "enum": sessions,
         }
-        if len(sessions) != 1:
+        if self.default_session(owner) is None:
             result["inputSchema"]["required"].append("session")
         return result
 
@@ -271,9 +280,11 @@ class Bridge:
                             limit=limit,
                             offset=offset,
                             downloadMedia=False,
+                            merge=False,
                             _data=False,
                         ),
                     )
+        require(self.allowed(owner, session, chat))
         if result.isError:
             raise Fault(-32603, "Lectura no disponible")
         envelope = json.loads(result.content[0].text)
@@ -303,15 +314,20 @@ class Bridge:
             ]
         }
 
-    async def post_signed(self, sub, key, wid, body):
+    async def post_signed(self, sub, key, wid, body, previous_key=None):
         stamp = str(int(time.time()))
-        mac = hmac.digest(key, f"{wid}.{stamp}.".encode() + body, "sha256")
+        signed = f"{wid}.{stamp}.".encode() + body
+        signatures = [
+            "v1," + base64.b64encode(hmac.digest(k, signed, "sha256")).decode()
+            for k in (key, previous_key)
+            if k is not None
+        ]
         headers = {
             "content-type": "application/json",
             "webhook-id": wid,
             "webhook-timestamp": stamp,
             "X-MCP-Subscription-Id": sub,
-            "webhook-signature": "v1," + base64.b64encode(mac).decode(),
+            "webhook-signature": " ".join(signatures),
         }
         async with httpx.AsyncClient(
             verify=self.tls, trust_env=False, follow_redirects=False, timeout=2
@@ -322,8 +338,8 @@ class Bridge:
         args, d = p.get("arguments"), p.get("delivery")
         require(p.get("name") == EVENT and isinstance(args, dict))
         session = (
-            args.get("session")
-            if method == "events/unsubscribe" and "session" in args
+            args.get("session", self.default_session(owner))
+            if method == "events/unsubscribe"
             else self.target(owner, args)
         )
         require(isinstance(session, str))
@@ -344,6 +360,9 @@ class Bridge:
                 (chat is None or self.allowed(owner, session, chat))
                 and p.get("cursor") is None
             )
+            ttl_ms = p.get("ttlMs")
+            require(ttl_ms is None or type(ttl_ms) is int and ttl_ms > 0)
+            ttl = self.ttl if ttl_ms is None else min(ttl_ms, self.ttl * 1000) / 1000
             secret = d.get("secret")
             require(isinstance(secret, str) and secret.startswith("whsec_"))
             key = base64.b64decode(secret[6:], validate=True)
@@ -378,9 +397,20 @@ class Bridge:
                         ),
                     )
                 verified = time.time()
-            expires = time.time() + self.ttl
+            require(
+                session in self.sessions(owner)
+                and (chat is None or self.allowed(owner, session, chat))
+            )
+            expires = time.time() + ttl
             with self.db:
-                if old and old["expires"] <= now:
+                if old and old["expires"] > time.time() and old["key"] != key:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO rotating_keys VALUES(?,?,?)",
+                        (sub, old["key"], min(expires, time.time() + 60)),
+                    )
+                elif not old or old["expires"] <= time.time():
+                    self.db.execute("DELETE FROM rotating_keys WHERE sub=?", (sub,))
+                if old and old["expires"] <= time.time():
                     self.db.execute("DELETE FROM jobs WHERE sub=?", (sub,))
                 self.db.execute(
                     "INSERT OR REPLACE INTO subs VALUES(?,?,?,?,?,?,?,?)",
@@ -441,6 +471,11 @@ class Bridge:
             if not await self.inventory.refresh(event["session"]):
                 return Response(status_code=503)
         async with self.lock:
+            if not self.db.execute(
+                "SELECT 1 FROM fresh_sessions WHERE session=? AND until>unixepoch('now')",
+                (event["session"],),
+            ).fetchone():
+                return Response(status_code=503)
             with self.db:
                 source = digest(event["session"], chat, mid)
                 if self.db.execute(
@@ -478,6 +513,10 @@ class Bridge:
                 with self.db:
                     self.db.execute("DELETE FROM subs WHERE expires<=?", (now,))
                     self.db.execute(
+                        "DELETE FROM rotating_keys WHERE until<=? OR sub NOT IN (SELECT id FROM subs)",
+                        (now,),
+                    )
+                    self.db.execute(
                         "DELETE FROM jobs WHERE sub NOT IN (SELECT id FROM subs)"
                     )
                 job = self.db.execute(
@@ -502,8 +541,16 @@ class Bridge:
                         and s["expires"] > time.time()
                     ):
                         try:
+                            previous = self.db.execute(
+                                "SELECT key FROM rotating_keys WHERE sub=? AND until>?",
+                                (s["id"], time.time()),
+                            ).fetchone()
                             res = await self.post_signed(
-                                s["id"], s["key"], job["id"], job["body"].encode()
+                                s["id"],
+                                s["key"],
+                                job["id"],
+                                job["body"].encode(),
+                                previous[0] if previous else None,
                             )
                             status = res.status_code
                         except httpx.HTTPError:

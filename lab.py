@@ -1,4 +1,4 @@
-"""Dependencias sintéticas y punto de entrada local. Python 3.12+."""
+"""Synthetic dependencies and local entry point for Python 3.12+."""
 
 import argparse
 import asyncio
@@ -45,7 +45,7 @@ FIXTURES = {
 
 
 class IdentityFixture:
-    """El SDK implementa authorization code, PKCE y validación del cliente."""
+    """The MCP SDK handles authorization codes, PKCE, and client validation."""
 
     def __init__(self):
         self.codes, self.tokens = {}, {}
@@ -186,7 +186,16 @@ def fake_waha(api_key, source):
         return json.dumps(dict(status=200, response=json.dumps(rows)))
 
     @mcp.tool(name="chats-list")
-    def chats(session: str, offset: int, limit: int):
+    def chats(
+        session: str,
+        offset: int,
+        limit: int,
+        sortBy: str,
+        sortOrder: str,
+        merge: bool = True,
+    ):
+        if merge or (sortBy, sortOrder) != ("id", "asc"):
+            raise ValueError("Stable chat ID order required")
         return envelope(
             [dict(id=c, name=t) for c, t in sorted(source.chats[session].items())][
                 offset : offset + limit
@@ -205,11 +214,17 @@ def fake_waha(api_key, source):
 
     @mcp.tool(name="chats-get-messages")
     def messages(
-        session: str, chatId: str, limit: int, offset: int, downloadMedia: bool
+        session: str,
+        chatId: str,
+        limit: int,
+        offset: int,
+        downloadMedia: bool,
+        merge: bool = True,
     ):
         if (
             session not in SESSIONS
             or chatId not in source.chats[session]
+            or merge
             or downloadMedia
         ):
             raise ValueError("unexpected arguments")
@@ -232,8 +247,8 @@ def fake_waha(api_key, source):
             dict(status=200, response=json.dumps(rows[offset : offset + limit]))
         )
 
-    # FastMCP no admite nombres de argumentos con guion bajo. La capa HTTP
-    # del simulador valida y elimina _data antes de entregar al SDK.
+    # FastMCP rejects leading underscores in tool parameters. Validate and remove
+    # _data at the simulator's HTTP boundary before forwarding to the SDK.
     upstream = mcp.streamable_http_app()
 
     async def app(scope, receive, send):
@@ -293,8 +308,9 @@ class Receiver:
         if (
             not stamp.isdigit()
             or abs(int(stamp) - time.time()) > 90
-            or not hmac.compare_digest(
-                "v1," + expected, req.headers.get("webhook-signature", "")
+            or not any(
+                hmac.compare_digest("v1," + expected, sig)
+                for sig in req.headers.get("webhook-signature", "").split()
             )
         ):
             return JSONResponse({}, 401)
