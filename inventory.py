@@ -25,6 +25,8 @@ class Inventory:
         self.sessions = tuple(sessions)
         self.inflight = {}
         self.metadata_revision = {}
+        self.wakeup = asyncio.Event()
+        self.unknown_retry_at = {}
         self.retry_at = {}
         self.failures = {}
         self.unknown_grace = 1
@@ -122,14 +124,12 @@ class Inventory:
                                 tags.append((session, cid, lid, name))
         return chats, tags, [(session, l["id"], l["name"]) for l in labels]
 
-    async def metadata_changed(self, session):
+    def metadata_changed(self, session):
         self.metadata_revision[session] = self.metadata_revision.get(session, 0) + 1
         self.invalid.add(session)
         self.updated.pop(session, None)
-        previous = self.inflight.get(session)
-        if previous is not None:
-            await asyncio.shield(previous)
-        return await self.refresh(session)
+        self.unknown_retry_at.pop(session, None)
+        self.wakeup.set()
 
     async def refresh(self, session, *, unknown=False):
         task = self.inflight.get(session)
@@ -137,9 +137,9 @@ class Inventory:
             now = time.monotonic()
             if now < self.retry_at.get(session, 0):
                 return False
-            if (
-                unknown
-                and now - self.updated.get(session, float("-inf")) < self.unknown_grace
+            if unknown and (
+                now < self.unknown_retry_at.get(session, 0)
+                or now - self.updated.get(session, float("-inf")) < self.unknown_grace
             ):
                 return False
             task = asyncio.create_task(
@@ -207,6 +207,7 @@ class Inventory:
 
     async def run(self):
         while True:
+            self.wakeup.clear()
             try:
                 results = await asyncio.gather(
                     *(
@@ -224,4 +225,7 @@ class Inventory:
                         )
             except Exception:
                 logging.getLogger(__name__).exception("Inventory reconciliation failed")
-            await asyncio.sleep(min(2, self.interval))
+            try:
+                await asyncio.wait_for(self.wakeup.wait(), min(2, self.interval))
+            except TimeoutError:
+                pass

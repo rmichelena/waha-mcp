@@ -181,7 +181,12 @@ class IdentityFixture:
             if self.introspection_outage:
                 return JSONResponse({}, 503)
             form = await req.form()
-            return JSONResponse(self.tokens.get(form.get("token"), {"active": False}))
+            token = form.get("token")
+            if token == "issuer-reject":
+                return JSONResponse({}, 400)
+            if token == "issuer-malformed":
+                return JSONResponse({})
+            return JSONResponse(self.tokens.get(token, {"active": False}))
 
         return Starlette(
             routes=[

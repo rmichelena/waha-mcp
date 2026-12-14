@@ -260,6 +260,12 @@ async def exercise(bridge, receiver, source, identity):
                 )
             ).status_code
 
+        async def metadata(event):
+            assert await hook("change", event=event) == 202
+            async with asyncio.timeout(5):
+                while SESSION in bridge.inventory.invalid:
+                    await asyncio.sleep(0.02)
+
         assert all([await can_read(SESSION, c) for c in (CHAT, "pcc@g.us", "ops@g.us")])
         assert not await can_read(SESSION, "otro@g.us")
         assert await can_read("soporte", "otro@g.us") and not await can_read(
@@ -290,7 +296,7 @@ async def exercise(bridge, receiver, source, identity):
                 while SESSION not in bridge.inventory.invalid:
                     await asyncio.sleep(0.01)
             assert not await can_read(SESSION, "ops@g.us")
-            assert not label_removed.done()
+            assert await asyncio.wait_for(label_removed, 0.5) == 202
         finally:
             release_snapshot.set()
             await asyncio.gather(
@@ -300,12 +306,14 @@ async def exercise(bridge, receiver, source, identity):
             )
             bridge.inventory.snapshot = snapshot
         assert await earlier_refresh is False
-        assert await label_removed == 204
+        async with asyncio.timeout(5):
+            while SESSION in bridge.inventory.invalid:
+                await asyncio.sleep(0.02)
         assert not await can_read(SESSION, "ops@g.us") and not await can_read(
             SESSION, CHAT
         )
         source.chats[SESSION][CHAT] = "Opp Lima"
-        assert await hook("change", event="group.v2.update") == 204
+        await metadata("group.v2.update")
         assert await can_read(SESSION, CHAT)
         print(
             "OK all chats, individual chats, multiple labels, Opp/PCC prefixes, and metadata changes"
@@ -414,21 +422,21 @@ async def exercise(bridge, receiver, source, identity):
         await received(2)  # prefix and OAuth selection subscriptions
         source.chats[SESSION][future] = "Otro"
         source.members[SESSION]["l2"].add(future)
-        assert await hook("change", event="label.chat.added") == 204
+        await metadata("label.chat.added")
         await hook("future-label", future)
         await received(4)  # label and OAuth selection subscriptions
         for sel in (prefixes, complete):
             await watch("events/unsubscribe", sel)
         # The name prefix still grants OAuth access after the label is removed.
         source.chats[SESSION][future] = "Opp Nuevo"
-        assert await hook("change", event="group.v2.update") == 204
+        await metadata("group.v2.update")
         receiver.fail_next = True
         await hook("pending-label", future)
         async with asyncio.timeout(3):
             while len(receiver.attempts) < 5:
                 await asyncio.sleep(0.03)
         source.members[SESSION]["l2"].discard(future)
-        assert await hook("change", event="label.chat.deleted") == 204
+        await metadata("label.chat.deleted")
         await hook("lost-label", future)
         await asyncio.sleep(1.3)
         assert len(receiver.attempts) == 5 and len(receiver.events) == 4
@@ -490,7 +498,7 @@ async def exercise(bridge, receiver, source, identity):
             while len(receiver.attempts) < 3:
                 await asyncio.sleep(0.02)
         source.chats[SESSION][CHAT] = "Archivado"
-        assert await hook("change", event="group.v2.update") == 204
+        await metadata("group.v2.update")
         await asyncio.sleep(1.3)
         assert len(receiver.attempts) == 3 and len(receiver.events) == 1
         assert bridge.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
@@ -500,7 +508,10 @@ async def exercise(bridge, receiver, source, identity):
                 """CREATE TEMP TRIGGER fail_invalidation BEFORE DELETE ON fresh_sessions
                                  BEGIN SELECT RAISE(ABORT,'synthetic write failure'); END"""
             )
-        assert await hook("broken", event="label.upsert") == 503
+        assert await hook("broken", event="label.upsert") == 202
+        async with asyncio.timeout(5):
+            while not bridge.inventory.failures.get(SESSION):
+                await asyncio.sleep(0.02)
         assert "error" in await rpc("tools/call", read_args())
         assert "error" in await rpc("events/subscribe", {**p, "ttlMs": 0}, single)
         assert "result" in await rpc(
@@ -599,7 +610,7 @@ async def exercise(bridge, receiver, source, identity):
                 "INSERT INTO jobs VALUES(?,?,?,0,0)",
                 ("malformed-test", live_late["id"], "invalid json"),
             )
-        await asyncio.sleep(1)
+        await asyncio.sleep(5)
         assert not bridge.db.execute(
             "SELECT 1 FROM jobs WHERE id='malformed-test'"
         ).fetchone()
@@ -624,6 +635,19 @@ async def exercise(bridge, receiver, source, identity):
         assert await bridge.principal("late-invalid") is None
         assert await bridge.principal("late-invalid") is None
         assert identity.introspection_calls == calls + 2
+        bridge.token_cache.pop(digest(single), None)
+        for credential, expected in (
+            ("issuer-reject", 401),
+            ("issuer-malformed", 503),
+            (single, 200),
+        ):
+            probe = await c.post(
+                RESOURCE,
+                headers={**headers, "authorization": "Bearer " + credential},
+                json={"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            )
+            assert probe.status_code == expected
+        calls = identity.introspection_calls
         identity.introspection_outage = True
         try:
             bridge.token_cache.pop(digest(single), None)
@@ -637,7 +661,7 @@ async def exercise(bridge, receiver, source, identity):
                 assert outage.headers["Retry-After"] == "1"
                 assert "WWW-Authenticate" not in outage.headers
             assert "result" in await rpc("ping")
-            assert identity.introspection_calls == calls + 3
+            assert identity.introspection_calls == calls + 1
         finally:
             identity.introspection_outage = False
             bridge.issuer_retry_at = 0
@@ -649,6 +673,22 @@ async def exercise(bridge, receiver, source, identity):
         try:
             assert await hook("slow") == 204
             await asyncio.wait_for(receiver.delivery_entered.wait(), 2)
+            assert (
+                bridge.db.execute(
+                    "SELECT attempts FROM jobs WHERE sub=?", (live["id"],)
+                ).fetchone()[0]
+                == 0
+            )
+            original_cap = bridge.jobs_per_subscription
+            bridge.jobs_per_subscription = 1
+            try:
+                assert await asyncio.wait_for(hook("while-slow"), 0.5) == 503
+                assert not bridge.db.execute(
+                    "SELECT 1 FROM seen WHERE id=?",
+                    (digest(SESSION, CHAT, "while-slow"),),
+                ).fetchone()
+            finally:
+                bridge.jobs_per_subscription = original_cap
             assert await asyncio.wait_for(hook("while-slow"), 0.5) == 204
             receiver.gone_next = True
         finally:

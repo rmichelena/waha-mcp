@@ -182,6 +182,7 @@ class Bridge:
         self.invalid_tokens = OrderedDict()
         self.issuer_retry_at = 0
         self.cleanup_at = 0
+        self.jobs_per_subscription = 1000
         self.inventory = Inventory(self.db, UPSTREAM, api_key, SESSIONS)
 
     def sessions(self, owner):
@@ -496,8 +497,8 @@ class Bridge:
                 "group.v2.join",
                 "group.v2.leave",
             }:
-                ok = await self.inventory.metadata_changed(event["session"])
-                return Response(status_code=204 if ok else 503)
+                self.inventory.metadata_changed(event["session"])
+                return Response(status_code=202)
             if event["event"] != "message":
                 return Response(status_code=204)
             m = event["payload"]
@@ -523,6 +524,7 @@ class Bridge:
             if not await self.inventory.refresh(event["session"], unknown=True):
                 return Response(status_code=503)
             if not self.db.execute(lookup, target).fetchone():
+                self.inventory.unknown_retry_at[event["session"]] = time.monotonic() + 5
                 return Response(status_code=503)
         with self.db:
             source = digest(event["session"], chat, mid)
@@ -535,6 +537,13 @@ class Bridge:
                     (event["session"], chat, time.time()),
                 ):
                     if self.matches(s, chat):
+                        pending = self.db.execute(
+                            "SELECT COUNT(*) FROM jobs WHERE sub=?", (s["id"],)
+                        ).fetchone()[0]
+                        if pending >= self.jobs_per_subscription:
+                            raise HTTPException(
+                                503, "Delivery queue full", headers={"Retry-After": "1"}
+                            )
                         eid = digest(s["id"], source)
                         body = json.dumps(
                             dict(
@@ -598,11 +607,6 @@ class Bridge:
             if job is None:
                 return True
             attempt = job["attempts"] + 1
-            with self.db:
-                self.db.execute(
-                    "UPDATE jobs SET attempts=?, due=? WHERE id=?",
-                    (attempt, time.time() + 2**attempt, job["id"]),
-                )
             s = self.db.execute(
                 "SELECT * FROM subs WHERE id=?", (job["sub"],)
             ).fetchone()
@@ -617,7 +621,7 @@ class Bridge:
                 with self.db:
                     self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
                 return True
-            status = 403
+            status = None
             if (
                 attempt <= 3
                 and s
@@ -640,13 +644,21 @@ class Bridge:
                 except httpx.HTTPError:
                     status = 503
             with self.db:
-                if (status >= 500 or status in (408, 429)) and attempt < 3:
+                if (
+                    status is not None
+                    and (status >= 500 or status in (408, 429))
+                    and attempt < 3
+                ):
                     self.db.execute(
                         "UPDATE jobs SET attempts=?,due=? WHERE id=?",
                         (attempt, time.time() + 2 ** (attempt - 1), job["id"]),
                     )
                 else:
-                    if not 200 <= status < 300:
+                    if status is None:
+                        logging.getLogger(__name__).info(
+                            "Delivery skipped by local policy"
+                        )
+                    elif not 200 <= status < 300:
                         logging.getLogger(__name__).warning(
                             "Delivery discarded with status %d after %d attempts",
                             status,
@@ -678,6 +690,20 @@ class Bridge:
                 response = await client.post(
                     ISSUER + "/introspect", data={"token": token}
                 )
+        except httpx.TransportError as error:
+            self.issuer_retry_at = time.monotonic() + 1
+            raise self.issuer_unavailable() from error
+        status = response.status_code
+        if status == 429 or status >= 500:
+            self.issuer_retry_at = time.monotonic() + 1
+            raise self.issuer_unavailable()
+        if 400 <= status < 500:
+            logging.getLogger(__name__).info(
+                "OAuth introspection rejected with status %d", status
+            )
+            claims = None
+        else:
+            try:
                 response.raise_for_status()
                 claims = response.json()
                 if (
@@ -685,9 +711,11 @@ class Bridge:
                     or type(claims.get("active")) is not bool
                 ):
                     raise ValueError("Invalid token introspection response")
-        except (httpx.HTTPError, ValueError) as error:
-            self.issuer_retry_at = time.monotonic() + 1
-            raise self.issuer_unavailable() from error
+            except (httpx.HTTPStatusError, ValueError) as error:
+                logging.getLogger(__name__).warning(
+                    "Unexpected OAuth introspection response"
+                )
+                raise self.issuer_unavailable() from error
 
         principal, expires = None, now + 1
         if (
