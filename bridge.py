@@ -14,6 +14,7 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 import httpx
@@ -139,7 +140,17 @@ def require(value):
 
 
 class Bridge:
-    def __init__(self, path, api_key, hook_key, cert, ttl=3600):
+    def __init__(self, path, api_key, hook_key, cert, ttl=3600, *, staging=None):
+        self.staging = staging
+        self.resource = staging.resource if staging else RESOURCE
+        self.issuer = staging.issuer if staging else ISSUER
+        self.upstream = staging.upstream if staging else UPSTREAM
+        self.session_names = (staging.session,) if staging else SESSIONS
+        self.introspection_url = (
+            staging.introspection if staging else ISSUER + "/introspect"
+        )
+        self.origin = self.resource.removesuffix("/mcp")
+        self.meta = self.origin + "/.well-known/oauth-protected-resource/mcp"
         self.db = sqlite3.connect(path)
         self.db.create_function("casefold", 1, str.casefold, deterministic=True)
         self.db.row_factory = sqlite3.Row
@@ -156,6 +167,29 @@ class Bridge:
             r["name"] for r in self.db.execute("PRAGMA table_info(subs)")
         }:
             self.db.execute("ALTER TABLE subs ADD COLUMN selector TEXT")
+        if "callback" not in {
+            r["name"] for r in self.db.execute("PRAGMA table_info(subs)")
+        }:
+            self.db.execute("ALTER TABLE subs ADD COLUMN callback TEXT")
+        if staging:
+            owner = digest(self.issuer, staging.subject, staging.client_id, "staging")
+            with self.db:
+                # This database belongs only to the single configured staging grant.
+                self.db.execute("DELETE FROM grants")
+                self.db.execute("DELETE FROM consents")
+                self.db.execute("DELETE FROM rules")
+                self.db.execute(
+                    "INSERT INTO grants VALUES(?,?,?,?)",
+                    (staging.subject, staging.session, staging.chat, ""),
+                )
+                self.db.execute(
+                    "INSERT INTO consents VALUES(?,?,?)",
+                    (owner, staging.subject, staging.session),
+                )
+                self.db.execute(
+                    "INSERT INTO rules VALUES(?,?,?,?)",
+                    (owner, staging.session, "chat", staging.chat),
+                )
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS rotating_keys(sub TEXT PRIMARY KEY, key BLOB, until REAL)"
         )
@@ -183,7 +217,10 @@ class Bridge:
         self.issuer_retry_at = 0
         self.cleanup_at = 0
         self.jobs_per_subscription = 1000
-        self.inventory = Inventory(self.db, UPSTREAM, api_key, SESSIONS)
+        self.inventory = Inventory(self.db, self.upstream, api_key, self.session_names)
+        if staging:
+            with self.db:
+                self.db.execute("DELETE FROM session_access")
 
     def sessions(self, owner):
         return [
@@ -307,7 +344,7 @@ class Bridge:
             headers={"X-Api-Key": self.api_key}, trust_env=False, timeout=5
         ) as client:
             async with asyncio.timeout(8), streamable_http_client(
-                UPSTREAM, http_client=client
+                self.upstream, http_client=client
             ) as (r, w, _):
                 async with ClientSession(r, w) as upstream:
                     await upstream.initialize()
@@ -359,7 +396,9 @@ class Bridge:
             ]
         }
 
-    async def post_signed(self, sub, key, wid, body, previous_key=None):
+    async def post_signed(
+        self, sub, key, wid, body, previous_key=None, *, callback=CALLBACK
+    ):
         stamp = str(int(time.time()))
         signed = f"{wid}.{stamp}.".encode() + body
         signatures = [
@@ -374,10 +413,14 @@ class Bridge:
             "X-MCP-Subscription-Id": sub,
             "webhook-signature": " ".join(signatures),
         }
+        if self.staging:
+            from staging_callback import send_callback
+
+            return await send_callback(self.staging, callback, headers, body, self.tls)
         async with httpx.AsyncClient(
             verify=self.tls, trust_env=False, follow_redirects=False, timeout=2
         ) as c:
-            return await c.post(CALLBACK, headers=headers, content=body)
+            return await c.post(callback, headers=headers, content=body)
 
     async def subscription(self, owner, method, p):
         args, d = p.get("arguments"), p.get("delivery")
@@ -390,9 +433,14 @@ class Bridge:
         require(isinstance(session, str))
         chat, rule = self.selector(args)
         require(isinstance(d, dict) and d.get("mode") == "webhook")
-        if d.get("url") != CALLBACK:
+        callback = d.get("url")
+        if not (
+            self.staging.allows_callback(callback)
+            if self.staging
+            else callback == CALLBACK
+        ):
             raise Fault(-32015, "CallbackEndpointError", reason="invalid_url")
-        sub = digest(owner, CALLBACK, EVENT, session, chat if rule is None else rule)
+        sub = digest(owner, callback, EVENT, session, chat if rule is None else rule)
         async with self.subscription_locks.setdefault(sub, asyncio.Lock()):
             if method == "events/unsubscribe":
                 with self.db:
@@ -426,7 +474,9 @@ class Bridge:
                     dict(type="verification", challenge=challenge)
                 ).encode()
                 try:
-                    res = await self.post_signed(sub, key, secrets.token_hex(16), body)
+                    res = await self.post_signed(
+                        sub, key, secrets.token_hex(16), body, callback=callback
+                    )
                     echoed = res.json().get("challenge") if res.is_success else None
                     if not isinstance(echoed, str) or not secrets.compare_digest(
                         challenge, echoed
@@ -459,7 +509,7 @@ class Bridge:
                 if old and old["expires"] <= time.time():
                     self.db.execute("DELETE FROM jobs WHERE sub=?", (sub,))
                 self.db.execute(
-                    "INSERT OR REPLACE INTO subs VALUES(?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO subs VALUES(?,?,?,?,?,?,?,?,?)",
                     (
                         sub,
                         owner,
@@ -469,6 +519,7 @@ class Bridge:
                         expires,
                         verified,
                         json.dumps(rule) if rule else None,
+                        callback,
                     ),
                 )
             return dict(
@@ -486,7 +537,7 @@ class Bridge:
             return Response(status_code=401)
         try:
             event = json.loads(raw)
-            if event["session"] not in SESSIONS:
+            if event["session"] not in self.session_names:
                 return Response(status_code=204)
             if event["event"] in {
                 "label.upsert",
@@ -639,6 +690,7 @@ class Bridge:
                         job["id"],
                         job["body"].encode(),
                         previous[0] if previous else None,
+                        callback=s["callback"] or CALLBACK,
                     )
                     status = res.status_code
                 except httpx.HTTPError:
@@ -688,7 +740,9 @@ class Bridge:
         try:
             async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
                 response = await client.post(
-                    ISSUER + "/introspect", data={"token": token}
+                    self.introspection_url,
+                    data={"token": token},
+                    auth=self.staging.introspection_auth if self.staging else None,
                 )
         except httpx.TransportError as error:
             self.issuer_retry_at = time.monotonic() + 1
@@ -696,6 +750,11 @@ class Bridge:
         status = response.status_code
         if status == 429 or status >= 500:
             self.issuer_retry_at = time.monotonic() + 1
+            raise self.issuer_unavailable()
+        if self.staging and 400 <= status < 500:
+            logging.getLogger(__name__).warning(
+                "Introspection endpoint returned HTTP %d", status
+            )
             raise self.issuer_unavailable()
         if 400 <= status < 500:
             logging.getLogger(__name__).info(
@@ -717,12 +776,27 @@ class Bridge:
                 )
                 raise self.issuer_unavailable() from error
 
+        if self.staging and isinstance(claims, dict):
+            if (
+                claims.get("sub") == self.staging.subject
+                and claims.get("client_id") == self.staging.client_id
+            ):
+                claims["grant_id"] = "staging"
+            else:
+                claims = None
         principal, expires = None, now + 1
         if (
             isinstance(claims, dict)
             and claims.get("active") is True
-            and claims.get("aud") == RESOURCE
-            and claims.get("iss") == ISSUER
+            and (
+                claims.get("aud") == self.resource
+                or (
+                    self.staging
+                    and isinstance(claims.get("aud"), list)
+                    and self.resource in claims["aud"]
+                )
+            )
+            and claims.get("iss") == self.issuer
             and type(claims.get("exp")) in (int, float)
             and claims["exp"] > time.time()
             and isinstance(claims.get("scope"), str)
@@ -733,7 +807,7 @@ class Bridge:
             )
         ):
             principal = digest(
-                ISSUER, claims["sub"], claims["client_id"], claims["grant_id"]
+                self.issuer, claims["sub"], claims["client_id"], claims["grant_id"]
             )
             expires = min(claims["exp"], now + 5)
         cache, capacity = (
@@ -752,7 +826,7 @@ class Bridge:
         return principal
 
     async def rpc(self, req):
-        if req.headers.get("origin") not in (None, RESOURCE.removesuffix("/mcp")):
+        if req.headers.get("origin") not in (None, self.origin, "https://chatgpt.com"):
             return Response(status_code=403)
         if req.headers.get("content-type", "").split(";")[0] != "application/json":
             return Response(status_code=415)
@@ -767,7 +841,7 @@ class Bridge:
             return Response(
                 status_code=401,
                 headers={
-                    "WWW-Authenticate": f'Bearer resource_metadata="{META}", scope="{SCOPE}"'
+                    "WWW-Authenticate": f'Bearer resource_metadata="{self.meta}", scope="{SCOPE}"'
                 },
             )
         rid = None
@@ -839,8 +913,8 @@ class Bridge:
         async def metadata(req):
             return JSONResponse(
                 dict(
-                    resource=RESOURCE,
-                    authorization_servers=[ISSUER],
+                    resource=self.resource,
+                    authorization_servers=[self.issuer],
                     scopes_supported=[SCOPE],
                     bearer_methods_supported=["header"],
                 )
@@ -849,11 +923,20 @@ class Bridge:
         return Starlette(
             routes=[
                 Route("/mcp", self.rpc, methods=["POST"]),
-                Route("/waha", self.hook, methods=["POST"]),
+                *(
+                    []
+                    if self.staging
+                    else [Route("/waha", self.hook, methods=["POST"])]
+                ),
                 Route("/.well-known/oauth-protected-resource/mcp", metadata),
             ],
             lifespan=lifespan,
-            middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"])],
+            middleware=[
+                Middleware(
+                    TrustedHostMiddleware,
+                    allowed_hosts=[urlsplit(self.resource).hostname],
+                )
+            ],
         )
 
 

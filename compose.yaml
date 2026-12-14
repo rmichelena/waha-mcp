@@ -1,0 +1,36 @@
+services:
+  waha-bridge:
+    build: .
+    env_file: [.env.staging]
+    environment:
+      WAHA_API_KEY_FILE: /run/secrets/waha_api_key
+      WAHA_WEBHOOK_KEY_FILE: /run/secrets/waha_webhook_key
+      OAUTH_INTROSPECTION_SECRET_FILE: /run/secrets/introspection_secret
+    secrets: [waha_api_key, waha_webhook_key, introspection_secret]
+    volumes:
+      - bridge-state:/data
+    networks: [proxy, waha]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    restart: unless-stopped
+
+networks:
+  proxy:
+    external: true
+    name: ${STAGING_PROXY_NETWORK:?Set the staging HTTPS proxy network}
+  waha:
+    external: true
+    name: ${STAGING_WAHA_NETWORK:?Set the private test WAHA network}
+
+volumes:
+  bridge-state:
+
+secrets:
+  waha_api_key:
+    file: ./secrets/waha-api-key
+  waha_webhook_key:
+    file: ./secrets/waha-webhook-key
+  introspection_secret:
+    file: ./secrets/oauth-introspection-secret

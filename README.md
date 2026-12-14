@@ -2,6 +2,8 @@
 
 Give an MCP client read-only access to selected WhatsApp chats and notify it when an incoming message matches a subscription. One ASGI service exposes `POST /mcp` and accepts signed WAHA webhooks at `POST /waha`. It calls the official WAHA MCP server for messages and chat metadata. The runnable lab uses a synthetic WAHA server, a test OAuth provider, and a local HTTPS callback receiver.
 
+For the separate Docker Compose staging entry point, see the [first end-to-end staging runbook](docs/staging.md).
+
 ## Run locally
 
 Use Linux, Python 3.12, and OpenSSL with `-addext` support. Ports 8710–8713 must be available on loopback. From the repository root:
