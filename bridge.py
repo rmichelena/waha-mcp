@@ -169,7 +169,11 @@ class Bridge:
                     "ALTER TABLE seen ADD COLUMN received REAL NOT NULL DEFAULT 0"
                 )
                 self.db.execute("UPDATE seen SET received=?", (time.time(),))
-        self.db.execute("CREATE INDEX IF NOT EXISTS seen_received ON seen(received)")
+        self.db.executescript("""
+            CREATE INDEX IF NOT EXISTS seen_received ON seen(received);
+            CREATE INDEX IF NOT EXISTS jobs_due ON jobs(due);
+            CREATE INDEX IF NOT EXISTS jobs_sub ON jobs(sub);
+        """)
         self.seen_retention = int(os.getenv("WAHA_SEEN_RETENTION_SECONDS", "604800"))
         if self.seen_retention <= 0:
             raise ValueError("WAHA_SEEN_RETENTION_SECONDS must be positive")
@@ -492,7 +496,7 @@ class Bridge:
                 "group.v2.join",
                 "group.v2.leave",
             }:
-                ok = await self.inventory.refresh(event["session"])
+                ok = await self.inventory.metadata_changed(event["session"])
                 return Response(status_code=204 if ok else 503)
             if event["event"] != "message":
                 return Response(status_code=204)
@@ -653,6 +657,11 @@ class Bridge:
                     self.db.execute("DELETE FROM subs WHERE id=?", (job["sub"],))
         return True
 
+    def issuer_unavailable(self):
+        return HTTPException(
+            503, "OAuth issuer unavailable", headers={"Retry-After": "1"}
+        )
+
     async def principal(self, token):
         key = digest(token)
         now = time.time()
@@ -663,21 +672,22 @@ class Bridge:
                 return cached[1]
             cache.pop(key, None)
         if time.monotonic() < self.issuer_retry_at:
-            return None
+            raise self.issuer_unavailable()
         try:
             async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
                 response = await client.post(
                     ISSUER + "/introspect", data={"token": token}
                 )
-                if response.status_code >= 500 or response.status_code == 429:
-                    self.issuer_retry_at = time.monotonic() + 1
-                    return None
-                claims = response.json() if response.is_success else None
-        except httpx.HTTPError:
+                response.raise_for_status()
+                claims = response.json()
+                if (
+                    not isinstance(claims, dict)
+                    or type(claims.get("active")) is not bool
+                ):
+                    raise ValueError("Invalid token introspection response")
+        except (httpx.HTTPError, ValueError) as error:
             self.issuer_retry_at = time.monotonic() + 1
-            return None
-        except ValueError:
-            claims = None
+            raise self.issuer_unavailable() from error
 
         principal, expires = None, now + 1
         if (

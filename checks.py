@@ -266,9 +266,41 @@ async def exercise(bridge, receiver, source, identity):
             "soporte", CHAT
         )
         assert await can_read(SESSION, "otro@g.us", token)
-        source.members[SESSION]["l1"].clear()
-        source.chats[SESSION][CHAT] = "Familia Opp"
-        assert await hook("change", event="label.chat.deleted") == 204
+        snapshot = bridge.inventory.snapshot
+        captured, release_snapshot = asyncio.Event(), asyncio.Event()
+
+        async def capture_before_label_change(session):
+            result = await snapshot(session)
+            if session == SESSION and not captured.is_set():
+                captured.set()
+                await release_snapshot.wait()
+            return result
+
+        bridge.inventory.snapshot = capture_before_label_change
+        earlier_refresh = asyncio.create_task(bridge.inventory.refresh(SESSION))
+        label_removed = None
+        try:
+            await asyncio.wait_for(captured.wait(), 3)
+            source.members[SESSION]["l1"].clear()
+            source.chats[SESSION][CHAT] = "Familia Opp"
+            label_removed = asyncio.create_task(
+                hook("change", event="label.chat.deleted")
+            )
+            async with asyncio.timeout(3):
+                while SESSION not in bridge.inventory.invalid:
+                    await asyncio.sleep(0.01)
+            assert not await can_read(SESSION, "ops@g.us")
+            assert not label_removed.done()
+        finally:
+            release_snapshot.set()
+            await asyncio.gather(
+                earlier_refresh,
+                *([label_removed] if label_removed else []),
+                return_exceptions=True,
+            )
+            bridge.inventory.snapshot = snapshot
+        assert await earlier_refresh is False
+        assert await label_removed == 204
         assert not await can_read(SESSION, "ops@g.us") and not await can_read(
             SESSION, CHAT
         )
@@ -594,13 +626,22 @@ async def exercise(bridge, receiver, source, identity):
         assert identity.introspection_calls == calls + 2
         identity.introspection_outage = True
         try:
-            assert await bridge.principal("outage-one") is None
-            assert await bridge.principal("outage-two") is None
+            bridge.token_cache.pop(digest(single), None)
+            for _ in range(2):
+                outage = await c.post(
+                    RESOURCE,
+                    headers={**headers, "authorization": "Bearer " + single},
+                    json={"jsonrpc": "2.0", "id": 10, "method": "ping"},
+                )
+                assert outage.status_code == 503
+                assert outage.headers["Retry-After"] == "1"
+                assert "WWW-Authenticate" not in outage.headers
             assert "result" in await rpc("ping")
             assert identity.introspection_calls == calls + 3
         finally:
             identity.introspection_outage = False
             bridge.issuer_retry_at = 0
+        assert "result" in await rpc("ping", credential=single)
 
         # A slow receiver cannot block the WAHA webhook request path.
         live = await subscribe()

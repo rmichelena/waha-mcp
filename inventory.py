@@ -24,6 +24,7 @@ class Inventory:
         self.db, self.url, self.key = db, url, key
         self.sessions = tuple(sessions)
         self.inflight = {}
+        self.metadata_revision = {}
         self.retry_at = {}
         self.failures = {}
         self.unknown_grace = 1
@@ -121,6 +122,15 @@ class Inventory:
                                 tags.append((session, cid, lid, name))
         return chats, tags, [(session, l["id"], l["name"]) for l in labels]
 
+    async def metadata_changed(self, session):
+        self.metadata_revision[session] = self.metadata_revision.get(session, 0) + 1
+        self.invalid.add(session)
+        self.updated.pop(session, None)
+        previous = self.inflight.get(session)
+        if previous is not None:
+            await asyncio.shield(previous)
+        return await self.refresh(session)
+
     async def refresh(self, session, *, unknown=False):
         task = self.inflight.get(session)
         if task is None:
@@ -132,14 +142,18 @@ class Inventory:
                 and now - self.updated.get(session, float("-inf")) < self.unknown_grace
             ):
                 return False
-            task = asyncio.create_task(self.replace(session))
+            task = asyncio.create_task(
+                self.replace(session, self.metadata_revision.get(session, 0))
+            )
             self.inflight[session] = task
         return await asyncio.shield(task)
 
-    async def replace(self, session):
+    async def replace(self, session, revision):
         try:
             async with asyncio.timeout(30):
                 chats, tags, labels = await self.snapshot(session)
+            if revision != self.metadata_revision.get(session, 0):
+                return False
             with self.db:
                 self.db.execute(
                     "DELETE FROM inventory_chats WHERE session=?", (session,)
