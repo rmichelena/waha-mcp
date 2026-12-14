@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 
 import httpx
@@ -29,18 +30,24 @@ class Inventory:
         self.updated = {}
         self.interval = 60
         self.page_size = 100
+        self.invalid = set()
+        db.create_function("inventory_fresh", 2, self.fresh)
         db.executescript("""
           CREATE TABLE IF NOT EXISTS inventory_chats(session TEXT,chat TEXT,title TEXT NOT NULL,PRIMARY KEY(session,chat));
           CREATE TABLE IF NOT EXISTS inventory_labels(session TEXT,id TEXT,name TEXT NOT NULL,PRIMARY KEY(session,id));
           CREATE TABLE IF NOT EXISTS session_access(user TEXT,session TEXT,PRIMARY KEY(user,session));
           CREATE TABLE IF NOT EXISTS fresh_sessions(session TEXT PRIMARY KEY, until REAL);
           DELETE FROM fresh_sessions;
-          CREATE VIEW IF NOT EXISTS eligible AS
+          DROP VIEW IF EXISTS eligible;
+          CREATE VIEW eligible AS
             SELECT DISTINCT a.user,i.session,i.chat,i.title FROM inventory_chats i
             JOIN (SELECT user,session,chat FROM grants UNION ALL SELECT user,session,NULL FROM session_access) a
             ON a.session=i.session AND (a.chat IS NULL OR a.chat=i.chat)
-            JOIN fresh_sessions f ON f.session=i.session AND f.until>unixepoch('now');
+            JOIN fresh_sessions f ON f.session=i.session AND inventory_fresh(f.session,f.until);
         """)
+
+    def fresh(self, session, until):
+        return session not in self.invalid and until > time.time()
 
     async def rows(self, api, tool, **args):
         result = await api.call_tool(tool, args)
@@ -79,6 +86,8 @@ class Inventory:
                         if not rows:
                             break
                         offset += len(rows)
+                        if offset > 10000:
+                            raise ValueError("chat limit exceeded")
                         for row in rows:
                             cid, title = chat_id(row["id"]), row.get("name")
                             if (
@@ -89,8 +98,6 @@ class Inventory:
                             ):
                                 raise ValueError("invalid chat")
                             chats[cid] = title or ""
-                    else:
-                        raise ValueError("chat limit exceeded")
                     labels = await self.rows(api, "labels-get-all", session=session)
                     for label in labels:
                         lid, name = label["id"], label["name"]
@@ -153,15 +160,22 @@ class Inventory:
                     "INSERT OR REPLACE INTO fresh_sessions VALUES(?,?)",
                     (session, time.time() + 2 * self.interval + 1),
                 )
+            self.invalid.discard(session)
             self.updated[session] = time.monotonic()
             self.failures.pop(session, None)
             self.retry_at.pop(session, None)
             return True
         except Exception:
-            logging.getLogger(__name__).warning("WAHA inventory unavailable")
-            with self.db:
-                self.db.execute(
-                    "DELETE FROM fresh_sessions WHERE session=?", (session,)
+            logging.getLogger(__name__).exception("WAHA inventory refresh failed")
+            self.invalid.add(session)
+            try:
+                with self.db:
+                    self.db.execute(
+                        "DELETE FROM fresh_sessions WHERE session=?", (session,)
+                    )
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception(
+                    "Could not persist inventory invalidation"
                 )
             self.updated.pop(session, None)
             failures = min(self.failures.get(session, 0) + 1, 6)
@@ -179,12 +193,21 @@ class Inventory:
 
     async def run(self):
         while True:
-            await asyncio.gather(
-                *(
-                    self.refresh(s)
-                    for s in self.sessions
-                    if time.monotonic() - self.updated.get(s, float("-inf"))
-                    >= self.interval
+            try:
+                results = await asyncio.gather(
+                    *(
+                        self.refresh(s)
+                        for s in self.sessions
+                        if time.monotonic() - self.updated.get(s, float("-inf"))
+                        >= self.interval
+                    ),
+                    return_exceptions=True,
                 )
-            )
+                for result in results:
+                    if isinstance(result, Exception):
+                        logging.getLogger(__name__).error(
+                            "Inventory task failed", exc_info=result
+                        )
+            except Exception:
+                logging.getLogger(__name__).exception("Inventory reconciliation failed")
             await asyncio.sleep(min(2, self.interval))

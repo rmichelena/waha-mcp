@@ -2,7 +2,6 @@
 
 from html import escape
 
-
 CONSENT_COPY = {
     "en": {
         "title": "Authorize synthetic-client",
@@ -72,7 +71,7 @@ def catalog(db, user, session):
             """SELECT DISTINCT l.id,l.name FROM tags l JOIN eligible g USING(session,chat)
                                 WHERE g.user=? AND l.session=?
                UNION SELECT l.id,l.name FROM inventory_labels l JOIN session_access a USING(session)
-               JOIN fresh_sessions f USING(session) WHERE a.user=? AND l.session=? AND f.until>unixepoch('now')
+               JOIN fresh_sessions f USING(session) WHERE a.user=? AND l.session=? AND inventory_fresh(f.session,f.until)
                ORDER BY 2""",
             (user, session, user, session),
         )

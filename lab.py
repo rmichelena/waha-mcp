@@ -56,6 +56,8 @@ class IdentityFixture:
     def __init__(self):
         self.codes, self.tokens = {}, {}
         self.pending = {}
+        self.introspection_calls = 0
+        self.introspection_outage = False
         self.client = OAuthClientInformationFull(
             client_id=CLIENT,
             redirect_uris=[REDIRECT],
@@ -83,7 +85,7 @@ class IdentityFixture:
         available = {
             r[0]
             for r in self.db.execute(
-                "SELECT session FROM eligible WHERE user='alice' UNION SELECT a.session FROM session_access a JOIN fresh_sessions f USING(session) WHERE a.user='alice' AND f.until>unixepoch('now')"
+                "SELECT session FROM eligible WHERE user='alice' UNION SELECT a.session FROM session_access a JOIN fresh_sessions f USING(session) WHERE a.user='alice' AND inventory_fresh(f.session,f.until)"
             )
         }
         language = consent_language(",".join(req.headers.getlist("accept-language")))
@@ -175,6 +177,9 @@ class IdentityFixture:
 
     def app(self):
         async def inspect_token(req):
+            self.introspection_calls += 1
+            if self.introspection_outage:
+                return JSONResponse({}, 503)
             form = await req.form()
             return JSONResponse(self.tokens.get(form.get("token"), {"active": False}))
 
@@ -432,7 +437,7 @@ async def run(test=False):
                 async with asyncio.timeout(10):
                     while len(bridge.inventory.updated) < len(SESSIONS):
                         await asyncio.sleep(0.02)
-                await exercise(bridge, receiver, source)
+                await exercise(bridge, receiver, source, identity)
             else:
                 print("MCP lab listening at " + RESOURCE, flush=True)
                 await asyncio.gather(*tasks)

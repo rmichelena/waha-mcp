@@ -10,13 +10,30 @@ from urllib.parse import urlparse, parse_qs
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from bridge import CALLBACK, CHAT, EVENT, META, RESOURCE, SCOPE, SESSION, SESSIONS
+from bridge import (
+    digest,
+    CALLBACK,
+    CHAT,
+    EVENT,
+    META,
+    RESOURCE,
+    SCOPE,
+    SESSION,
+    SESSIONS,
+)
 from lab import CLIENT, REDIRECT
 
 
-async def exercise(bridge, receiver, source):
+async def exercise(bridge, receiver, source, identity):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as c:
-        r = await c.post(RESOURCE, headers={"Authorization": "Bearer invalid"}, json={})
+        r = await c.post(
+            RESOURCE,
+            headers={
+                "Authorization": "Bearer invalid",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={},
+        )
         assert r.status_code == 401 and META in r.headers["www-authenticate"]
         meta = (await c.get(META)).json()
         (issuer,) = meta["authorization_servers"]
@@ -211,13 +228,20 @@ async def exercise(bridge, receiver, source):
             )
             return "result" in await rpc("tools/call", params, credential)
 
-        async def hook(mid, chat=CHAT, valid=True, session=SESSION, event="message"):
+        async def hook(
+            mid,
+            chat=CHAT,
+            valid=True,
+            session=SESSION,
+            event="message",
+            direction=False,
+        ):
             payload = dict(
                 session=session,
                 event=event,
                 payload={
                     "from": chat,
-                    "fromMe": False,
+                    **({"fromMe": direction} if direction is not None else {}),
                     "id": mid,
                     "timestamp": int(time.time()),
                     "body": "privado",
@@ -401,7 +425,7 @@ async def exercise(bridge, receiver, source):
             "OK single- and multi-session consent, concurrent tokens, and isolation with identical chat and message IDs"
         )
         assert await hook("bad", valid=False) == 401
-        assert await hook("wrong", "other") == 204
+        assert await hook("wrong", "other") == 503
         receiver.fail_next = True
         assert await hook("one") == 204 and await hook("one") == 204
         async with asyncio.timeout(5):
@@ -439,6 +463,11 @@ async def exercise(bridge, receiver, source):
         assert len(receiver.attempts) == 3 and len(receiver.events) == 1
         assert bridge.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
         source.fail = True
+        with bridge.db:
+            bridge.db.execute(
+                """CREATE TEMP TRIGGER fail_invalidation BEFORE DELETE ON fresh_sessions
+                                 BEGIN SELECT RAISE(ABORT,'synthetic write failure'); END"""
+            )
         assert await hook("broken", event="label.upsert") == 503
         assert "error" in await rpc("tools/call", read_args())
         assert "error" in await rpc("events/subscribe", {**p, "ttlMs": 0}, single)
@@ -446,6 +475,8 @@ async def exercise(bridge, receiver, source):
             "events/unsubscribe", {**p, "arguments": {"chat_id": CHAT}}, single
         )
         assert not await can_read(SESSION, "otro@g.us", token)
+        with bridge.db:
+            bridge.db.execute("DROP TRIGGER fail_invalidation")
         source.fail = False
         del source.chats[SESSION][future]
         source.labels[SESSION]["l2"] = "Renombrada"
@@ -483,13 +514,20 @@ async def exercise(bridge, receiver, source):
         snapshot = bridge.inventory.snapshot
         entered, release = asyncio.Event(), asyncio.Event()
         calls = 0
+        shared = []
+        previous_interval = bridge.inventory.interval
+        bridge.inventory.interval = 3600
+        late_chat, late_message = "late@g.us", "first-late"
+        bridge.inventory.unknown_grace = 1
+        late_hook = None
 
         async def pause_snapshot(session):
             nonlocal calls
             calls += 1
+            captured = await snapshot(session)
             entered.set()
             await release.wait()
-            return await snapshot(session)
+            return captured
 
         bridge.inventory.snapshot = pause_snapshot
         refresh = asyncio.create_task(bridge.inventory.refresh(SESSION))
@@ -503,13 +541,66 @@ async def exercise(bridge, receiver, source):
             shared = [
                 asyncio.create_task(bridge.inventory.refresh(SESSION)) for _ in range(6)
             ]
-            await asyncio.sleep(0)
+            source.chats[SESSION][late_chat] = "PCC Just Created"
+            late_hook = asyncio.create_task(hook(late_message, late_chat))
+            await asyncio.sleep(0.1)
+            assert not late_hook.done()
             assert calls == 1
         finally:
             release.set()
-        assert all(await asyncio.gather(refresh, *shared))
-        assert calls == 1
-        bridge.inventory.snapshot = snapshot
+            await asyncio.gather(refresh, *shared, return_exceptions=True)
+            bridge.inventory.snapshot = snapshot
+            bridge.inventory.interval = previous_interval
+        assert calls == 1 and await late_hook == 503
+        late_id = digest(SESSION, late_chat, late_message)
+        with bridge.db:
+            assert not bridge.db.execute(
+                "SELECT 1 FROM seen WHERE id=?", (late_id,)
+            ).fetchone()
+        assert await hook(late_message, late_chat) == 503
+        assert not bridge.db.execute(
+            "SELECT 1 FROM seen WHERE id=?", (late_id,)
+        ).fetchone()
+        live_late = await watch("events/subscribe", {"prefixes": ["PCC"]})
+        with bridge.db:
+            bridge.db.execute(
+                "INSERT INTO jobs VALUES(?,?,?,0,0)",
+                ("malformed-test", live_late["id"], "invalid json"),
+            )
+        await asyncio.sleep(1)
+        assert not bridge.db.execute(
+            "SELECT 1 FROM jobs WHERE id='malformed-test'"
+        ).fetchone()
+        assert await hook("missing-direction", late_chat, direction=None) == 400
+        assert await hook("outbound", late_chat, direction="true") == 204
+        assert await hook(late_message, late_chat, direction="false") == 204
+        async with asyncio.timeout(3):
+            while not any(
+                event["data"]["message_id"] == late_message
+                for event in receiver.events.values()
+            ):
+                await asyncio.sleep(0.02)
+        assert await watch("events/unsubscribe", {"prefixes": ["PCC"]}) == {}
+
+        # Both outcomes are cached, and invalid tokens cannot evict valid ones.
+        bridge.token_cache.clear()
+        bridge.invalid_tokens.clear()
+        calls = identity.introspection_calls
+        assert "result" in await rpc("ping")
+        assert "result" in await rpc("ping")
+        assert identity.introspection_calls == calls + 1
+        assert await bridge.principal("late-invalid") is None
+        assert await bridge.principal("late-invalid") is None
+        assert identity.introspection_calls == calls + 2
+        identity.introspection_outage = True
+        try:
+            assert await bridge.principal("outage-one") is None
+            assert await bridge.principal("outage-two") is None
+            assert "result" in await rpc("ping")
+            assert identity.introspection_calls == calls + 3
+        finally:
+            identity.introspection_outage = False
+            bridge.issuer_retry_at = 0
 
         # A slow receiver cannot block the WAHA webhook request path.
         live = await subscribe()
@@ -538,6 +629,7 @@ async def exercise(bridge, receiver, source):
                 "SELECT 1 FROM seen WHERE id='expired-test'"
             ).fetchone():
                 await asyncio.sleep(0.02)
+        assert bridge.db.execute("SELECT 1 FROM seen WHERE id=?", (late_id,)).fetchone()
         print(
             "OK shared refresh, live reads and ingestion, slow receiver, HTTP 410/413, notifications, and deduplication retention"
         )

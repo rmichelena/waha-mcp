@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import ssl
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from weakref import WeakValueDictionary
@@ -173,7 +174,9 @@ class Bridge:
         if self.seen_retention <= 0:
             raise ValueError("WAHA_SEEN_RETENTION_SECONDS must be positive")
         self.subscription_locks = WeakValueDictionary()
-        self.token_cache = {}
+        self.token_cache = OrderedDict()
+        self.invalid_tokens = OrderedDict()
+        self.issuer_retry_at = 0
         self.cleanup_at = 0
         self.inventory = Inventory(self.db, UPSTREAM, api_key, SESSIONS)
 
@@ -182,7 +185,7 @@ class Bridge:
             row[0]
             for row in self.db.execute(
                 """SELECT c.session FROM consents c JOIN fresh_sessions f USING(session)
-                   WHERE c.owner=? AND f.until>unixepoch('now') AND (
+                   WHERE c.owner=? AND inventory_fresh(f.session,f.until) AND (
                      EXISTS(SELECT 1 FROM session_access a WHERE a.user=c.user AND a.session=c.session)
                      OR EXISTS(SELECT 1 FROM eligible g WHERE g.user=c.user AND g.session=c.session)
                    ) ORDER BY c.session""",
@@ -199,7 +202,13 @@ class Bridge:
     def target(self, owner, args):
         available = self.sessions(owner)
         selected = args.get("session", self.default_session(owner))
-        require(isinstance(selected, str) and selected in available)
+        require(isinstance(selected, str))
+        if selected not in available:
+            if self.db.execute(
+                "SELECT 1 FROM consents WHERE owner=? AND session=?", (owner, selected)
+            ).fetchone():
+                raise Fault(-32001, "Session unavailable")
+            require(False)
         return selected
 
     def allowed(self, owner, session, chat):
@@ -488,9 +497,14 @@ class Bridge:
             if event["event"] != "message":
                 return Response(status_code=204)
             m = event["payload"]
-            if m.get("fromMe") is not False and not (
-                type(m.get("fromMe")) is int and m["fromMe"] == 0
-            ):
+            direction = m["fromMe"]
+            if isinstance(direction, str):
+                direction = {"false": False, "0": False, "true": True, "1": True}.get(
+                    direction.strip().lower()
+                )
+            if type(direction) not in (bool, int, float) or direction not in (0, 1):
+                return Response(status_code=400)
+            if direction:
                 return Response(status_code=204)
             chat, mid = m["from"], m["id"]
             if not all(isinstance(x, str) and 0 < len(x) <= 256 for x in (chat, mid)):
@@ -498,17 +512,14 @@ class Bridge:
             stamp = utc(m["timestamp"])
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
             return Response(status_code=400)
-        if not self.db.execute(
-            "SELECT 1 FROM inventory_chats JOIN fresh_sessions USING(session) WHERE session=? AND chat=? AND until>unixepoch('now')",
-            (event["session"], chat),
-        ).fetchone():
+        lookup = """SELECT 1 FROM inventory_chats JOIN fresh_sessions USING(session)
+                    WHERE session=? AND chat=? AND inventory_fresh(session,until)"""
+        target = event["session"], chat
+        if not self.db.execute(lookup, target).fetchone():
             if not await self.inventory.refresh(event["session"], unknown=True):
                 return Response(status_code=503)
-        if not self.db.execute(
-            "SELECT 1 FROM fresh_sessions WHERE session=? AND until>unixepoch('now')",
-            (event["session"],),
-        ).fetchone():
-            return Response(status_code=503)
+            if not self.db.execute(lookup, target).fetchone():
+                return Response(status_code=503)
         with self.db:
             source = digest(event["session"], chat, mid)
             if self.db.execute(
@@ -570,14 +581,14 @@ class Bridge:
                 )
             self.cleanup_at = now + 1
         job = self.db.execute(
-            "SELECT j.* FROM jobs j JOIN subs s ON s.id=j.sub JOIN fresh_sessions f ON f.session=s.session WHERE j.due<=? AND s.expires>? AND f.until>unixepoch('now') ORDER BY j.due,j.rowid LIMIT 1",
+            "SELECT j.* FROM jobs j JOIN subs s ON s.id=j.sub JOIN fresh_sessions f ON f.session=s.session WHERE j.due<=? AND s.expires>? AND inventory_fresh(f.session,f.until) ORDER BY j.due,j.rowid LIMIT 1",
             (now, now),
         ).fetchone()
         if job is None:
             return False
         async with self.subscription_locks.setdefault(job["sub"], asyncio.Lock()):
             job = self.db.execute(
-                "SELECT j.* FROM jobs j JOIN subs s ON s.id=j.sub JOIN fresh_sessions f ON f.session=s.session WHERE j.id=? AND s.expires>? AND f.until>unixepoch('now')",
+                "SELECT j.* FROM jobs j JOIN subs s ON s.id=j.sub JOIN fresh_sessions f ON f.session=s.session WHERE j.id=? AND s.expires>? AND inventory_fresh(f.session,f.until)",
                 (job["id"], time.time()),
             ).fetchone()
             if job is None:
@@ -591,11 +602,22 @@ class Bridge:
             s = self.db.execute(
                 "SELECT * FROM subs WHERE id=?", (job["sub"],)
             ).fetchone()
+            try:
+                chat = json.loads(job["body"])["data"]["chat_id"]
+                if not isinstance(chat, str):
+                    raise ValueError("Invalid queued chat ID")
+            except (ValueError, KeyError, TypeError):
+                logging.getLogger(__name__).exception(
+                    "Discarding malformed delivery job"
+                )
+                with self.db:
+                    self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+                return True
             status = 403
             if (
                 attempt <= 3
                 and s
-                and self.matches(s, json.loads(job["body"])["data"]["chat_id"])
+                and self.matches(s, chat)
                 and s["expires"] > time.time()
             ):
                 try:
@@ -620,6 +642,12 @@ class Bridge:
                         (attempt, time.time() + 2 ** (attempt - 1), job["id"]),
                     )
                 else:
+                    if not 200 <= status < 300:
+                        logging.getLogger(__name__).warning(
+                            "Delivery discarded with status %d after %d attempts",
+                            status,
+                            attempt,
+                        )
                     self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
                 if status == 410:
                     self.db.execute("DELETE FROM subs WHERE id=?", (job["sub"],))
@@ -627,20 +655,29 @@ class Bridge:
 
     async def principal(self, token):
         key = digest(token)
-        cached = self.token_cache.get(key)
         now = time.time()
-        if cached and cached[0] > now:
-            return cached[1]
+        for cache in (self.token_cache, self.invalid_tokens):
+            cached = cache.get(key)
+            if cached and cached[0] > now:
+                cache.move_to_end(key)
+                return cached[1]
+            cache.pop(key, None)
+        if time.monotonic() < self.issuer_retry_at:
+            return None
         try:
             async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
                 response = await client.post(
                     ISSUER + "/introspect", data={"token": token}
                 )
-                if not response.is_success:
+                if response.status_code >= 500 or response.status_code == 429:
+                    self.issuer_retry_at = time.monotonic() + 1
                     return None
-                claims = response.json()
-        except (httpx.HTTPError, ValueError):
+                claims = response.json() if response.is_success else None
+        except httpx.HTTPError:
+            self.issuer_retry_at = time.monotonic() + 1
             return None
+        except ValueError:
+            claims = None
 
         principal, expires = None, now + 1
         if (
@@ -661,12 +698,29 @@ class Bridge:
                 ISSUER, claims["sub"], claims["client_id"], claims["grant_id"]
             )
             expires = min(claims["exp"], now + 5)
-        if len(self.token_cache) >= 4096:
-            self.token_cache.pop(next(iter(self.token_cache)))
-        self.token_cache[key] = expires, principal
+        cache, capacity = (
+            (self.token_cache, 4096) if principal else (self.invalid_tokens, 512)
+        )
+        if key not in cache and len(cache) >= capacity:
+            expired = [
+                entry for entry, (deadline, _) in cache.items() if deadline <= now
+            ]
+            for entry in expired:
+                del cache[entry]
+            if len(cache) >= capacity:
+                cache.popitem(last=False)
+        cache[key] = expires, principal
+        cache.move_to_end(key)
         return principal
 
     async def rpc(self, req):
+        if req.headers.get("origin") not in (None, RESOURCE.removesuffix("/mcp")):
+            return Response(status_code=403)
+        if req.headers.get("content-type", "").split(";")[0] != "application/json":
+            return Response(status_code=415)
+        accept = req.headers.get("accept", "")
+        if not all(t in accept for t in ("application/json", "text/event-stream")):
+            return Response(status_code=406)
         bearer = req.headers.get("authorization", "")
         principal = (
             await self.principal(bearer[7:]) if bearer.startswith("Bearer ") else None
@@ -678,13 +732,6 @@ class Bridge:
                     "WWW-Authenticate": f'Bearer resource_metadata="{META}", scope="{SCOPE}"'
                 },
             )
-        if req.headers.get("origin") not in (None, RESOURCE.removesuffix("/mcp")):
-            return Response(status_code=403)
-        if req.headers.get("content-type", "").split(";")[0] != "application/json":
-            return Response(status_code=415)
-        accept = req.headers.get("accept", "")
-        if not all(t in accept for t in ("application/json", "text/event-stream")):
-            return Response(status_code=406)
         rid = None
         try:
             msg = json.loads(await limited(req))
@@ -730,7 +777,7 @@ class Bridge:
         except (ValueError, TypeError, KeyError):
             answer = {"error": {"code": -32602, "message": "Solicitud no válida"}}
         except Exception:
-            logging.getLogger(__name__).error("MCP request failed")
+            logging.getLogger(__name__).exception("MCP request failed")
             answer = {"error": {"code": -32603, "message": "Dependencia no disponible"}}
         return JSONResponse(dict(jsonrpc="2.0", id=rid, **answer))
 
