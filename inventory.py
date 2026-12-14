@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 
 import httpx
@@ -21,22 +22,35 @@ def chat_id(value):
 class Inventory:
     def __init__(self, db, url, key, sessions):
         self.db, self.url, self.key = db, url, key
-        self.locks = {session: asyncio.Lock() for session in sessions}
+        self.sessions = tuple(sessions)
+        self.inflight = {}
+        self.metadata_revision = {}
+        self.wakeup = asyncio.Event()
+        self.unknown_retry_at = {}
+        self.retry_at = {}
+        self.failures = {}
+        self.unknown_grace = 1
         self.updated = {}
         self.interval = 60
         self.page_size = 100
+        self.invalid = set()
+        db.create_function("inventory_fresh", 2, self.fresh)
         db.executescript("""
           CREATE TABLE IF NOT EXISTS inventory_chats(session TEXT,chat TEXT,title TEXT NOT NULL,PRIMARY KEY(session,chat));
           CREATE TABLE IF NOT EXISTS inventory_labels(session TEXT,id TEXT,name TEXT NOT NULL,PRIMARY KEY(session,id));
           CREATE TABLE IF NOT EXISTS session_access(user TEXT,session TEXT,PRIMARY KEY(user,session));
           CREATE TABLE IF NOT EXISTS fresh_sessions(session TEXT PRIMARY KEY, until REAL);
           DELETE FROM fresh_sessions;
-          CREATE VIEW IF NOT EXISTS eligible AS
+          DROP VIEW IF EXISTS eligible;
+          CREATE VIEW eligible AS
             SELECT DISTINCT a.user,i.session,i.chat,i.title FROM inventory_chats i
             JOIN (SELECT user,session,chat FROM grants UNION ALL SELECT user,session,NULL FROM session_access) a
             ON a.session=i.session AND (a.chat IS NULL OR a.chat=i.chat)
-            JOIN fresh_sessions f ON f.session=i.session AND f.until>unixepoch('now');
+            JOIN fresh_sessions f ON f.session=i.session AND inventory_fresh(f.session,f.until);
         """)
+
+    def fresh(self, session, until):
+        return session not in self.invalid and until > time.time()
 
     async def rows(self, api, tool, **args):
         result = await api.call_tool(tool, args)
@@ -60,7 +74,8 @@ class Inventory:
             ):
                 async with ClientSession(r, w) as api:
                     await api.initialize()
-                    for offset in range(0, 10000, self.page_size):
+                    offset = 0
+                    while offset <= 10000:
                         rows = await self.rows(
                             api,
                             "chats-list",
@@ -71,6 +86,11 @@ class Inventory:
                             offset=offset,
                             limit=self.page_size,
                         )
+                        if not rows:
+                            break
+                        offset += len(rows)
+                        if offset > 10000:
+                            raise ValueError("chat limit exceeded")
                         for row in rows:
                             cid, title = chat_id(row["id"]), row.get("name")
                             if (
@@ -81,10 +101,6 @@ class Inventory:
                             ):
                                 raise ValueError("invalid chat")
                             chats[cid] = title or ""
-                        if len(rows) < self.page_size:
-                            break
-                    else:
-                        raise ValueError("chat limit exceeded")
                     labels = await self.rows(api, "labels-get-all", session=session)
                     for label in labels:
                         lid, name = label["id"], label["name"]
@@ -108,52 +124,108 @@ class Inventory:
                                 tags.append((session, cid, lid, name))
         return chats, tags, [(session, l["id"], l["name"]) for l in labels]
 
-    async def refresh(self, session):
-        async with self.locks[session]:
+    def metadata_changed(self, session):
+        self.metadata_revision[session] = self.metadata_revision.get(session, 0) + 1
+        self.invalid.add(session)
+        self.updated.pop(session, None)
+        self.unknown_retry_at.pop(session, None)
+        self.wakeup.set()
+
+    async def refresh(self, session, *, unknown=False):
+        task = self.inflight.get(session)
+        if task is None:
+            now = time.monotonic()
+            if now < self.retry_at.get(session, 0):
+                return False
+            if unknown and (
+                now < self.unknown_retry_at.get(session, 0)
+                or now - self.updated.get(session, float("-inf")) < self.unknown_grace
+            ):
+                return False
+            task = asyncio.create_task(
+                self.replace(session, self.metadata_revision.get(session, 0))
+            )
+            self.inflight[session] = task
+        return await asyncio.shield(task)
+
+    async def replace(self, session, revision):
+        try:
+            async with asyncio.timeout(30):
+                chats, tags, labels = await self.snapshot(session)
+            if revision != self.metadata_revision.get(session, 0):
+                return False
             with self.db:
                 self.db.execute(
-                    "DELETE FROM fresh_sessions WHERE session=?", (session,)
+                    "DELETE FROM inventory_chats WHERE session=?", (session,)
                 )
+                self.db.execute(
+                    "DELETE FROM inventory_labels WHERE session=?", (session,)
+                )
+                self.db.executemany(
+                    "INSERT INTO inventory_labels VALUES(?,?,?)", labels
+                )
+                self.db.execute("DELETE FROM tags WHERE session=?", (session,))
+                self.db.executemany(
+                    "INSERT INTO inventory_chats VALUES(?,?,?)",
+                    [(session, c, t) for c, t in chats.items()],
+                )
+                self.db.executemany("INSERT OR IGNORE INTO tags VALUES(?,?,?,?)", tags)
+                self.db.execute(
+                    "INSERT OR REPLACE INTO fresh_sessions VALUES(?,?)",
+                    (session, time.time() + 2 * self.interval + 1),
+                )
+            self.invalid.discard(session)
+            self.updated[session] = time.monotonic()
+            self.failures.pop(session, None)
+            self.retry_at.pop(session, None)
+            return True
+        except Exception:
+            logging.getLogger(__name__).exception("WAHA inventory refresh failed")
+            self.invalid.add(session)
             try:
-                async with asyncio.timeout(30):
-                    chats, tags, labels = await self.snapshot(session)
                 with self.db:
                     self.db.execute(
-                        "DELETE FROM inventory_chats WHERE session=?", (session,)
+                        "DELETE FROM fresh_sessions WHERE session=?", (session,)
                     )
-                    self.db.execute(
-                        "DELETE FROM inventory_labels WHERE session=?", (session,)
-                    )
-                    self.db.executemany(
-                        "INSERT INTO inventory_labels VALUES(?,?,?)", labels
-                    )
-                    self.db.execute("DELETE FROM tags WHERE session=?", (session,))
-                    self.db.executemany(
-                        "INSERT INTO inventory_chats VALUES(?,?,?)",
-                        [(session, c, t) for c, t in chats.items()],
-                    )
-                    self.db.executemany(
-                        "INSERT OR IGNORE INTO tags VALUES(?,?,?,?)", tags
-                    )
-                    self.db.execute(
-                        "INSERT INTO fresh_sessions VALUES(?,?)",
-                        (session, time.time() + 2 * self.interval + 1),
-                    )
-                self.updated[session] = time.monotonic()
-                return True
-            except Exception:
-                logging.getLogger(__name__).warning("WAHA inventory unavailable")
-                self.updated.pop(session, None)
-                return False
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception(
+                    "Could not persist inventory invalidation"
+                )
+            self.updated.pop(session, None)
+            failures = min(self.failures.get(session, 0) + 1, 6)
+            self.failures[session] = failures
+            self.retry_at[session] = time.monotonic() + 2**failures
+            return False
+        finally:
+            self.inflight.pop(session, None)
+
+    async def close(self):
+        tasks = list(self.inflight.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def run(self):
         while True:
-            await asyncio.gather(
-                *(
-                    self.refresh(s)
-                    for s in self.locks
-                    if time.monotonic() - self.updated.get(s, float("-inf"))
-                    >= self.interval
+            self.wakeup.clear()
+            try:
+                results = await asyncio.gather(
+                    *(
+                        self.refresh(s)
+                        for s in self.sessions
+                        if time.monotonic() - self.updated.get(s, float("-inf"))
+                        >= self.interval
+                    ),
+                    return_exceptions=True,
                 )
-            )
-            await asyncio.sleep(min(2, self.interval))
+                for result in results:
+                    if isinstance(result, Exception):
+                        logging.getLogger(__name__).error(
+                            "Inventory task failed", exc_info=result
+                        )
+            except Exception:
+                logging.getLogger(__name__).exception("Inventory reconciliation failed")
+            try:
+                await asyncio.wait_for(self.wakeup.wait(), min(2, self.interval))
+            except TimeoutError:
+                pass

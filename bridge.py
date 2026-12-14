@@ -5,18 +5,23 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+import os
 import secrets
 import sqlite3
 import ssl
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
+from weakref import WeakValueDictionary
 
 import httpx
 from inventory import Inventory
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from starlette.applications import Starlette
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -156,14 +161,39 @@ class Bridge:
         )
         self.api_key, self.hook_key, self.ttl = api_key, hook_key, ttl
         self.tls = ssl.create_default_context(cafile=cert)
-        self.lock = asyncio.Lock()
+        if "received" not in {
+            r["name"] for r in self.db.execute("PRAGMA table_info(seen)")
+        }:
+            with self.db:
+                self.db.execute(
+                    "ALTER TABLE seen ADD COLUMN received REAL NOT NULL DEFAULT 0"
+                )
+                self.db.execute("UPDATE seen SET received=?", (time.time(),))
+        self.db.executescript("""
+            CREATE INDEX IF NOT EXISTS seen_received ON seen(received);
+            CREATE INDEX IF NOT EXISTS jobs_due ON jobs(due);
+            CREATE INDEX IF NOT EXISTS jobs_sub ON jobs(sub);
+        """)
+        self.seen_retention = int(os.getenv("WAHA_SEEN_RETENTION_SECONDS", "604800"))
+        if self.seen_retention <= 0:
+            raise ValueError("WAHA_SEEN_RETENTION_SECONDS must be positive")
+        self.subscription_locks = WeakValueDictionary()
+        self.token_cache = OrderedDict()
+        self.invalid_tokens = OrderedDict()
+        self.issuer_retry_at = 0
+        self.cleanup_at = 0
+        self.jobs_per_subscription = 1000
         self.inventory = Inventory(self.db, UPSTREAM, api_key, SESSIONS)
 
     def sessions(self, owner):
         return [
             row[0]
             for row in self.db.execute(
-                "SELECT DISTINCT c.session FROM consents c JOIN eligible g USING(user,session) WHERE c.owner=? ORDER BY c.session",
+                """SELECT c.session FROM consents c JOIN fresh_sessions f USING(session)
+                   WHERE c.owner=? AND inventory_fresh(f.session,f.until) AND (
+                     EXISTS(SELECT 1 FROM session_access a WHERE a.user=c.user AND a.session=c.session)
+                     OR EXISTS(SELECT 1 FROM eligible g WHERE g.user=c.user AND g.session=c.session)
+                   ) ORDER BY c.session""",
                 (owner,),
             )
         ]
@@ -177,7 +207,13 @@ class Bridge:
     def target(self, owner, args):
         available = self.sessions(owner)
         selected = args.get("session", self.default_session(owner))
-        require(isinstance(selected, str) and selected in available)
+        require(isinstance(selected, str))
+        if selected not in available:
+            if self.db.execute(
+                "SELECT 1 FROM consents WHERE owner=? AND session=?", (owner, selected)
+            ).fetchone():
+                raise Fault(-32001, "Session unavailable")
+            require(False)
         return selected
 
     def allowed(self, owner, session, chat):
@@ -230,7 +266,10 @@ class Bridge:
                 )
             )
             rule[field] = sorted(
-                set(v.strip().casefold() if field == "prefixes" else v for v in values)
+                set(
+                    v.strip().casefold() if field == "prefixes" else v.strip()
+                    for v in values
+                )
             )
         return None, rule
 
@@ -284,22 +323,28 @@ class Bridge:
                             _data=False,
                         ),
                     )
-        require(self.allowed(owner, session, chat))
+        if not self.allowed(owner, session, chat):
+            raise Fault(-32001, "Chat access is no longer available")
         if result.isError:
             raise Fault(-32603, "Lectura no disponible")
-        envelope = json.loads(result.content[0].text)
-        require(envelope["status"] == 200)
-        rows = json.loads(envelope["response"])
-        require(isinstance(rows, list) and len(rows) <= limit)
-        messages = [
-            {
-                "id": m["id"],
-                "timestamp": m["timestamp"],
-                "text": str(m.get("body") or "")[:8000],
-            }
-            for m in rows
-            if term is None or term.casefold() in str(m.get("body") or "").casefold()
-        ]
+        try:
+            envelope = json.loads(result.content[0].text)
+            rows = json.loads(envelope["response"])
+            if (
+                envelope["status"] != 200
+                or not isinstance(rows, list)
+                or len(rows) > limit
+            ):
+                raise ValueError("Invalid upstream response")
+            messages = []
+            for row in rows:
+                body = str(row.get("body") or "")[:8000]
+                if term is None or term.casefold() in body.casefold():
+                    messages.append(
+                        dict(id=row["id"], timestamp=row["timestamp"], text=body)
+                    )
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+            raise Fault(-32603, "WAHA message read failed") from error
         next_offset = (
             offset + limit if len(rows) == limit and offset + limit <= 10000 else None
         )
@@ -348,7 +393,7 @@ class Bridge:
         if d.get("url") != CALLBACK:
             raise Fault(-32015, "CallbackEndpointError", reason="invalid_url")
         sub = digest(owner, CALLBACK, EVENT, session, chat if rule is None else rule)
-        async with self.lock:
+        async with self.subscription_locks.setdefault(sub, asyncio.Lock()):
             if method == "events/unsubscribe":
                 with self.db:
                     self.db.execute("DELETE FROM jobs WHERE sub=?", (sub,))
@@ -357,7 +402,8 @@ class Bridge:
                     )
                 return {}
             require(
-                (chat is None or self.allowed(owner, session, chat))
+                session in self.sessions(owner)
+                and (chat is None or self.allowed(owner, session, chat))
                 and p.get("cursor") is None
             )
             ttl_ms = p.get("ttlMs")
@@ -451,12 +497,19 @@ class Bridge:
                 "group.v2.join",
                 "group.v2.leave",
             }:
-                ok = await self.inventory.refresh(event["session"])
-                return Response(status_code=204 if ok else 503)
+                self.inventory.metadata_changed(event["session"])
+                return Response(status_code=202)
             if event["event"] != "message":
                 return Response(status_code=204)
             m = event["payload"]
-            if m["fromMe"] is not False:
+            direction = m["fromMe"]
+            if isinstance(direction, str):
+                direction = {"false": False, "0": False, "true": True, "1": True}.get(
+                    direction.strip().lower()
+                )
+            if type(direction) not in (bool, int, float) or direction not in (0, 1):
+                return Response(status_code=400)
+            if direction:
                 return Response(status_code=204)
             chat, mid = m["from"], m["id"]
             if not all(isinstance(x, str) and 0 < len(x) <= 256 for x in (chat, mid)):
@@ -464,145 +517,241 @@ class Bridge:
             stamp = utc(m["timestamp"])
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
             return Response(status_code=400)
-        if not self.db.execute(
-            "SELECT 1 FROM inventory_chats JOIN fresh_sessions USING(session) WHERE session=? AND chat=? AND until>unixepoch('now')",
-            (event["session"], chat),
-        ).fetchone():
-            if not await self.inventory.refresh(event["session"]):
+        lookup = """SELECT 1 FROM inventory_chats JOIN fresh_sessions USING(session)
+                    WHERE session=? AND chat=? AND inventory_fresh(session,until)"""
+        target = event["session"], chat
+        if not self.db.execute(lookup, target).fetchone():
+            if not await self.inventory.refresh(event["session"], unknown=True):
                 return Response(status_code=503)
-        async with self.lock:
-            if not self.db.execute(
-                "SELECT 1 FROM fresh_sessions WHERE session=? AND until>unixepoch('now')",
-                (event["session"],),
-            ).fetchone():
+            if not self.db.execute(lookup, target).fetchone():
+                self.inventory.unknown_retry_at[event["session"]] = time.monotonic() + 5
                 return Response(status_code=503)
-            with self.db:
-                source = digest(event["session"], chat, mid)
-                if self.db.execute(
-                    "INSERT OR IGNORE INTO seen VALUES(?)", (source,)
-                ).rowcount:
-                    for s in self.db.execute(
-                        "SELECT * FROM subs WHERE session=? AND (chat=? OR chat IS NULL) AND expires>?",
-                        (event["session"], chat, time.time()),
-                    ):
-                        if self.matches(s, chat):
-                            eid = digest(s["id"], source)
-                            body = json.dumps(
-                                dict(
-                                    eventId=eid,
-                                    name=EVENT,
-                                    timestamp=stamp,
-                                    cursor=None,
-                                    data=dict(
-                                        session=event["session"],
-                                        chat_id=chat,
-                                        message_id=mid,
-                                    ),
-                                )
+        with self.db:
+            source = digest(event["session"], chat, mid)
+            if self.db.execute(
+                "INSERT OR IGNORE INTO seen(id,received) VALUES(?,?)",
+                (source, time.time()),
+            ).rowcount:
+                for s in self.db.execute(
+                    "SELECT * FROM subs WHERE session=? AND (chat=? OR chat IS NULL) AND expires>?",
+                    (event["session"], chat, time.time()),
+                ):
+                    if self.matches(s, chat):
+                        pending = self.db.execute(
+                            "SELECT COUNT(*) FROM jobs WHERE sub=?", (s["id"],)
+                        ).fetchone()[0]
+                        if pending >= self.jobs_per_subscription:
+                            raise HTTPException(
+                                503, "Delivery queue full", headers={"Retry-After": "1"}
                             )
-                            self.db.execute(
-                                "INSERT INTO jobs VALUES(?,?,?,0,0)",
-                                (eid, s["id"], body),
+                        eid = digest(s["id"], source)
+                        body = json.dumps(
+                            dict(
+                                eventId=eid,
+                                name=EVENT,
+                                timestamp=stamp,
+                                cursor=None,
+                                data=dict(
+                                    session=event["session"],
+                                    chat_id=chat,
+                                    message_id=mid,
+                                ),
                             )
+                        )
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO jobs VALUES(?,?,?,0,0)",
+                            (eid, s["id"], body),
+                        )
         return Response(status_code=204)
 
     async def worker(self):
         while True:
-            async with self.lock:
-                now = time.time()
-                with self.db:
-                    self.db.execute("DELETE FROM subs WHERE expires<=?", (now,))
-                    self.db.execute(
-                        "DELETE FROM rotating_keys WHERE until<=? OR sub NOT IN (SELECT id FROM subs)",
-                        (now,),
-                    )
-                    self.db.execute(
-                        "DELETE FROM jobs WHERE sub NOT IN (SELECT id FROM subs)"
-                    )
-                job = self.db.execute(
-                    "SELECT j.* FROM jobs j JOIN subs s ON s.id=j.sub JOIN fresh_sessions f ON f.session=s.session WHERE j.due<=? AND f.until>unixepoch('now') ORDER BY j.due,j.rowid LIMIT 1",
+            try:
+                delivered = await self.deliver_next()
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Delivery worker iteration failed"
+                )
+                await asyncio.sleep(1)
+            else:
+                if not delivered:
+                    await asyncio.sleep(0.05)
+
+    async def deliver_next(self):
+        now = time.time()
+        if now >= self.cleanup_at:
+            with self.db:
+                self.db.execute("DELETE FROM subs WHERE expires<=?", (now,))
+                self.db.execute(
+                    "DELETE FROM rotating_keys WHERE until<=? OR sub NOT IN (SELECT id FROM subs)",
                     (now,),
-                ).fetchone()
-                if job:
-                    attempt = job["attempts"] + 1
-                    with self.db:
-                        self.db.execute(
-                            "UPDATE jobs SET attempts=?, due=? WHERE id=?",
-                            (attempt, now + 2**attempt, job["id"]),
-                        )
-                    s = self.db.execute(
-                        "SELECT * FROM subs WHERE id=?", (job["sub"],)
+                )
+                self.db.execute(
+                    "DELETE FROM jobs WHERE sub NOT IN (SELECT id FROM subs)"
+                )
+                self.db.execute(
+                    "DELETE FROM seen WHERE received<=?", (now - self.seen_retention,)
+                )
+            self.cleanup_at = now + 1
+        job = self.db.execute(
+            "SELECT j.* FROM jobs j JOIN subs s ON s.id=j.sub JOIN fresh_sessions f ON f.session=s.session WHERE j.due<=? AND s.expires>? AND inventory_fresh(f.session,f.until) ORDER BY j.due,j.rowid LIMIT 1",
+            (now, now),
+        ).fetchone()
+        if job is None:
+            return False
+        async with self.subscription_locks.setdefault(job["sub"], asyncio.Lock()):
+            job = self.db.execute(
+                "SELECT j.* FROM jobs j JOIN subs s ON s.id=j.sub JOIN fresh_sessions f ON f.session=s.session WHERE j.id=? AND s.expires>? AND inventory_fresh(f.session,f.until)",
+                (job["id"], time.time()),
+            ).fetchone()
+            if job is None:
+                return True
+            attempt = job["attempts"] + 1
+            s = self.db.execute(
+                "SELECT * FROM subs WHERE id=?", (job["sub"],)
+            ).fetchone()
+            try:
+                chat = json.loads(job["body"])["data"]["chat_id"]
+                if not isinstance(chat, str):
+                    raise ValueError("Invalid queued chat ID")
+            except (ValueError, KeyError, TypeError):
+                logging.getLogger(__name__).exception(
+                    "Discarding malformed delivery job"
+                )
+                with self.db:
+                    self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+                return True
+            status = None
+            if (
+                attempt <= 3
+                and s
+                and self.matches(s, chat)
+                and s["expires"] > time.time()
+            ):
+                try:
+                    previous = self.db.execute(
+                        "SELECT key FROM rotating_keys WHERE sub=? AND until>?",
+                        (s["id"], time.time()),
                     ).fetchone()
-                    status = 403
-                    if (
-                        attempt <= 3
-                        and s
-                        and self.matches(s, json.loads(job["body"])["data"]["chat_id"])
-                        and s["expires"] > time.time()
-                    ):
-                        try:
-                            previous = self.db.execute(
-                                "SELECT key FROM rotating_keys WHERE sub=? AND until>?",
-                                (s["id"], time.time()),
-                            ).fetchone()
-                            res = await self.post_signed(
-                                s["id"],
-                                s["key"],
-                                job["id"],
-                                job["body"].encode(),
-                                previous[0] if previous else None,
-                            )
-                            status = res.status_code
-                        except httpx.HTTPError:
-                            status = 503
-                    with self.db:
-                        if (status >= 500 or status in (408, 429)) and attempt < 3:
-                            self.db.execute(
-                                "UPDATE jobs SET attempts=?,due=? WHERE id=?",
-                                (attempt, time.time() + 2 ** (attempt - 1), job["id"]),
-                            )
-                        else:
-                            self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
-                        if status == 410:
-                            self.db.execute(
-                                "DELETE FROM subs WHERE id=?", (job["sub"],)
-                            )
-            await asyncio.sleep(0.05)
+                    res = await self.post_signed(
+                        s["id"],
+                        s["key"],
+                        job["id"],
+                        job["body"].encode(),
+                        previous[0] if previous else None,
+                    )
+                    status = res.status_code
+                except httpx.HTTPError:
+                    status = 503
+            with self.db:
+                if (
+                    status is not None
+                    and (status >= 500 or status in (408, 429))
+                    and attempt < 3
+                ):
+                    self.db.execute(
+                        "UPDATE jobs SET attempts=?,due=? WHERE id=?",
+                        (attempt, time.time() + 2 ** (attempt - 1), job["id"]),
+                    )
+                else:
+                    if status is None:
+                        logging.getLogger(__name__).info(
+                            "Delivery skipped by local policy"
+                        )
+                    elif not 200 <= status < 300:
+                        logging.getLogger(__name__).warning(
+                            "Delivery discarded with status %d after %d attempts",
+                            status,
+                            attempt,
+                        )
+                    self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+                if status == 410:
+                    self.db.execute("DELETE FROM subs WHERE id=?", (job["sub"],))
+        return True
+
+    def issuer_unavailable(self):
+        return HTTPException(
+            503, "OAuth issuer unavailable", headers={"Retry-After": "1"}
+        )
+
+    async def principal(self, token):
+        key = digest(token)
+        now = time.time()
+        for cache in (self.token_cache, self.invalid_tokens):
+            cached = cache.get(key)
+            if cached and cached[0] > now:
+                cache.move_to_end(key)
+                return cached[1]
+            cache.pop(key, None)
+        if time.monotonic() < self.issuer_retry_at:
+            raise self.issuer_unavailable()
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
+                response = await client.post(
+                    ISSUER + "/introspect", data={"token": token}
+                )
+        except httpx.TransportError as error:
+            self.issuer_retry_at = time.monotonic() + 1
+            raise self.issuer_unavailable() from error
+        status = response.status_code
+        if status == 429 or status >= 500:
+            self.issuer_retry_at = time.monotonic() + 1
+            raise self.issuer_unavailable()
+        if 400 <= status < 500:
+            logging.getLogger(__name__).info(
+                "OAuth introspection rejected with status %d", status
+            )
+            claims = None
+        else:
+            try:
+                response.raise_for_status()
+                claims = response.json()
+                if (
+                    not isinstance(claims, dict)
+                    or type(claims.get("active")) is not bool
+                ):
+                    raise ValueError("Invalid token introspection response")
+            except (httpx.HTTPStatusError, ValueError) as error:
+                logging.getLogger(__name__).warning(
+                    "Unexpected OAuth introspection response"
+                )
+                raise self.issuer_unavailable() from error
+
+        principal, expires = None, now + 1
+        if (
+            isinstance(claims, dict)
+            and claims.get("active") is True
+            and claims.get("aud") == RESOURCE
+            and claims.get("iss") == ISSUER
+            and type(claims.get("exp")) in (int, float)
+            and claims["exp"] > time.time()
+            and isinstance(claims.get("scope"), str)
+            and SCOPE in claims["scope"].split()
+            and all(
+                isinstance(claims.get(k), str) and claims[k]
+                for k in ("sub", "client_id", "grant_id")
+            )
+        ):
+            principal = digest(
+                ISSUER, claims["sub"], claims["client_id"], claims["grant_id"]
+            )
+            expires = min(claims["exp"], now + 5)
+        cache, capacity = (
+            (self.token_cache, 4096) if principal else (self.invalid_tokens, 512)
+        )
+        if key not in cache and len(cache) >= capacity:
+            expired = [
+                entry for entry, (deadline, _) in cache.items() if deadline <= now
+            ]
+            for entry in expired:
+                del cache[entry]
+            if len(cache) >= capacity:
+                cache.popitem(last=False)
+        cache[key] = expires, principal
+        cache.move_to_end(key)
+        return principal
 
     async def rpc(self, req):
-        bearer = req.headers.get("authorization", "")
-        principal = None
-        if bearer.startswith("Bearer "):
-            async with httpx.AsyncClient(trust_env=False, timeout=2) as c:
-                try:
-                    res = await c.post(
-                        ISSUER + "/introspect", data={"token": bearer[7:]}
-                    )
-                    t = res.json()
-                    if (
-                        res.is_success
-                        and t.get("active") is True
-                        and t.get("aud") == RESOURCE
-                        and t.get("iss") == ISSUER
-                        and t.get("exp", 0) > time.time()
-                        and SCOPE in t.get("scope", "").split()
-                    ):
-                        if all(
-                            isinstance(t.get(k), str) and t[k]
-                            for k in ("sub", "client_id", "grant_id")
-                        ):
-                            principal = digest(
-                                ISSUER, t["sub"], t["client_id"], t["grant_id"]
-                            )
-                except (httpx.HTTPError, ValueError):
-                    pass
-        if not isinstance(principal, str) or not principal:
-            return Response(
-                status_code=401,
-                headers={
-                    "WWW-Authenticate": f'Bearer resource_metadata="{META}", scope="{SCOPE}"'
-                },
-            )
         if req.headers.get("origin") not in (None, RESOURCE.removesuffix("/mcp")):
             return Response(status_code=403)
         if req.headers.get("content-type", "").split(";")[0] != "application/json":
@@ -610,15 +759,29 @@ class Bridge:
         accept = req.headers.get("accept", "")
         if not all(t in accept for t in ("application/json", "text/event-stream")):
             return Response(status_code=406)
+        bearer = req.headers.get("authorization", "")
+        principal = (
+            await self.principal(bearer[7:]) if bearer.startswith("Bearer ") else None
+        )
+        if not isinstance(principal, str) or not principal:
+            return Response(
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": f'Bearer resource_metadata="{META}", scope="{SCOPE}"'
+                },
+            )
         rid = None
         try:
             msg = json.loads(await limited(req))
             require(isinstance(msg, dict) and msg.get("jsonrpc") == "2.0")
             rid, method, p = msg.get("id"), msg["method"], msg.get("params", {})
-            require(isinstance(p, dict))
-            if method == "notifications/initialized" and rid is None:
+            if (
+                "id" not in msg
+                and isinstance(method, str)
+                and method.startswith("notifications/")
+            ):
                 return Response(status_code=202)
-            require(rid is not None)
+            require(rid is not None and isinstance(p, dict))
             if method == "initialize":
                 result = dict(
                     protocolVersion=VERSION,
@@ -645,11 +808,14 @@ class Bridge:
             else:
                 raise Fault(-32601, "Método desconocido")
             answer = {"result": result}
+        except HTTPException:
+            raise
         except Fault as e:
             answer = {"error": e.error}
         except (ValueError, TypeError, KeyError):
             answer = {"error": {"code": -32602, "message": "Solicitud no válida"}}
         except Exception:
+            logging.getLogger(__name__).exception("MCP request failed")
             answer = {"error": {"code": -32603, "message": "Dependencia no disponible"}}
         return JSONResponse(dict(jsonrpc="2.0", id=rid, **answer))
 
@@ -667,6 +833,7 @@ class Bridge:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+                await self.inventory.close()
                 self.db.close()
 
         async def metadata(req):
@@ -691,8 +858,6 @@ class Bridge:
 
 
 async def limited(req: Request):
-    from starlette.exceptions import HTTPException
-
     data = bytearray()
     async for part in req.stream():
         if len(data) + len(part) > 262144:

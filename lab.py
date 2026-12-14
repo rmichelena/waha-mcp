@@ -56,6 +56,8 @@ class IdentityFixture:
     def __init__(self):
         self.codes, self.tokens = {}, {}
         self.pending = {}
+        self.introspection_calls = 0
+        self.introspection_outage = False
         self.client = OAuthClientInformationFull(
             client_id=CLIENT,
             redirect_uris=[REDIRECT],
@@ -83,7 +85,7 @@ class IdentityFixture:
         available = {
             r[0]
             for r in self.db.execute(
-                "SELECT DISTINCT session FROM eligible WHERE user='alice'"
+                "SELECT session FROM eligible WHERE user='alice' UNION SELECT a.session FROM session_access a JOIN fresh_sessions f USING(session) WHERE a.user='alice' AND inventory_fresh(f.session,f.until)"
             )
         }
         language = consent_language(",".join(req.headers.getlist("accept-language")))
@@ -124,7 +126,8 @@ class IdentityFixture:
                 status_code=400,
                 headers=headers,
             )
-        if not self.pending.pop(nonce, None):
+        pending = self.pending.pop(nonce, None)
+        if not pending or pending[0] <= time.time():
             return JSONResponse({}, 400)
         grant_id = secrets.token_urlsafe(32)
         code = secrets.token_urlsafe(32)
@@ -174,8 +177,16 @@ class IdentityFixture:
 
     def app(self):
         async def inspect_token(req):
+            self.introspection_calls += 1
+            if self.introspection_outage:
+                return JSONResponse({}, 503)
             form = await req.form()
-            return JSONResponse(self.tokens.get(form.get("token"), {"active": False}))
+            token = form.get("token")
+            if token == "issuer-reject":
+                return JSONResponse({}, 400)
+            if token == "issuer-malformed":
+                return JSONResponse({})
+            return JSONResponse(self.tokens.get(token, {"active": False}))
 
         return Starlette(
             routes=[
@@ -213,7 +224,7 @@ def fake_waha(api_key, source):
             raise ValueError("Stable chat ID order required")
         return envelope(
             [dict(id=c, name=t) for c, t in sorted(source.chats[session].items())][
-                offset : offset + limit
+                offset : offset + min(limit, 2)
             ]
         )
 
@@ -309,6 +320,9 @@ class Receiver:
         self.events, self.attempts = {}, []
         self.challenges = 0
         self.fail_next = False
+        self.gone_next = False
+        self.delivery_entered = asyncio.Event()
+        self.delivery_gate = None
 
     async def handle(self, req):
         raw = await req.body()
@@ -340,6 +354,12 @@ class Receiver:
             "session",
         }
         self.attempts.append(wid)
+        if self.delivery_gate is not None:
+            self.delivery_entered.set()
+            await self.delivery_gate.wait()
+        if self.gone_next:
+            self.gone_next = False
+            return JSONResponse({}, 410)
         if self.fail_next:
             self.fail_next = False
             return JSONResponse({}, 503)
@@ -349,6 +369,8 @@ class Receiver:
 
 async def run(test=False):
     logging.disable(logging.INFO)
+    if test and not __debug__:
+        raise RuntimeError("Run the simulator tests without Python optimization")
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="puente-") as temp:
         cert, key = [str(Path(temp) / n) for n in ("cert.pem", "key.pem")]
@@ -387,7 +409,8 @@ async def run(test=False):
                 "INSERT INTO session_access VALUES('alice',?)", [(s,) for s in SESSIONS]
             )
         if test:
-            bridge.inventory.page_size = 2
+            bridge.inventory.page_size = 3
+            bridge.inventory.unknown_grace = 0
         identity.db = bridge.db
         apps = [
             bridge.app(),
@@ -419,7 +442,7 @@ async def run(test=False):
                 async with asyncio.timeout(10):
                     while len(bridge.inventory.updated) < len(SESSIONS):
                         await asyncio.sleep(0.02)
-                await exercise(bridge, receiver, source)
+                await exercise(bridge, receiver, source, identity)
             else:
                 print("MCP lab listening at " + RESOURCE, flush=True)
                 await asyncio.gather(*tasks)
