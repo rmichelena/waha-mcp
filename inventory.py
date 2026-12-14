@@ -21,7 +21,11 @@ def chat_id(value):
 class Inventory:
     def __init__(self, db, url, key, sessions):
         self.db, self.url, self.key = db, url, key
-        self.locks = {session: asyncio.Lock() for session in sessions}
+        self.sessions = tuple(sessions)
+        self.inflight = {}
+        self.retry_at = {}
+        self.failures = {}
+        self.unknown_grace = 1
         self.updated = {}
         self.interval = 60
         self.page_size = 100
@@ -60,7 +64,8 @@ class Inventory:
             ):
                 async with ClientSession(r, w) as api:
                     await api.initialize()
-                    for offset in range(0, 10000, self.page_size):
+                    offset = 0
+                    while offset <= 10000:
                         rows = await self.rows(
                             api,
                             "chats-list",
@@ -71,6 +76,9 @@ class Inventory:
                             offset=offset,
                             limit=self.page_size,
                         )
+                        if not rows:
+                            break
+                        offset += len(rows)
                         for row in rows:
                             cid, title = chat_id(row["id"]), row.get("name")
                             if (
@@ -81,8 +89,6 @@ class Inventory:
                             ):
                                 raise ValueError("invalid chat")
                             chats[cid] = title or ""
-                        if len(rows) < self.page_size:
-                            break
                     else:
                         raise ValueError("chat limit exceeded")
                     labels = await self.rows(api, "labels-get-all", session=session)
@@ -108,50 +114,75 @@ class Inventory:
                                 tags.append((session, cid, lid, name))
         return chats, tags, [(session, l["id"], l["name"]) for l in labels]
 
-    async def refresh(self, session):
-        async with self.locks[session]:
+    async def refresh(self, session, *, unknown=False):
+        task = self.inflight.get(session)
+        if task is None:
+            now = time.monotonic()
+            if now < self.retry_at.get(session, 0):
+                return False
+            if (
+                unknown
+                and now - self.updated.get(session, float("-inf")) < self.unknown_grace
+            ):
+                return False
+            task = asyncio.create_task(self.replace(session))
+            self.inflight[session] = task
+        return await asyncio.shield(task)
+
+    async def replace(self, session):
+        try:
+            async with asyncio.timeout(30):
+                chats, tags, labels = await self.snapshot(session)
+            with self.db:
+                self.db.execute(
+                    "DELETE FROM inventory_chats WHERE session=?", (session,)
+                )
+                self.db.execute(
+                    "DELETE FROM inventory_labels WHERE session=?", (session,)
+                )
+                self.db.executemany(
+                    "INSERT INTO inventory_labels VALUES(?,?,?)", labels
+                )
+                self.db.execute("DELETE FROM tags WHERE session=?", (session,))
+                self.db.executemany(
+                    "INSERT INTO inventory_chats VALUES(?,?,?)",
+                    [(session, c, t) for c, t in chats.items()],
+                )
+                self.db.executemany("INSERT OR IGNORE INTO tags VALUES(?,?,?,?)", tags)
+                self.db.execute(
+                    "INSERT OR REPLACE INTO fresh_sessions VALUES(?,?)",
+                    (session, time.time() + 2 * self.interval + 1),
+                )
+            self.updated[session] = time.monotonic()
+            self.failures.pop(session, None)
+            self.retry_at.pop(session, None)
+            return True
+        except Exception:
+            logging.getLogger(__name__).warning("WAHA inventory unavailable")
             with self.db:
                 self.db.execute(
                     "DELETE FROM fresh_sessions WHERE session=?", (session,)
                 )
-            try:
-                async with asyncio.timeout(30):
-                    chats, tags, labels = await self.snapshot(session)
-                with self.db:
-                    self.db.execute(
-                        "DELETE FROM inventory_chats WHERE session=?", (session,)
-                    )
-                    self.db.execute(
-                        "DELETE FROM inventory_labels WHERE session=?", (session,)
-                    )
-                    self.db.executemany(
-                        "INSERT INTO inventory_labels VALUES(?,?,?)", labels
-                    )
-                    self.db.execute("DELETE FROM tags WHERE session=?", (session,))
-                    self.db.executemany(
-                        "INSERT INTO inventory_chats VALUES(?,?,?)",
-                        [(session, c, t) for c, t in chats.items()],
-                    )
-                    self.db.executemany(
-                        "INSERT OR IGNORE INTO tags VALUES(?,?,?,?)", tags
-                    )
-                    self.db.execute(
-                        "INSERT INTO fresh_sessions VALUES(?,?)",
-                        (session, time.time() + 2 * self.interval + 1),
-                    )
-                self.updated[session] = time.monotonic()
-                return True
-            except Exception:
-                logging.getLogger(__name__).warning("WAHA inventory unavailable")
-                self.updated.pop(session, None)
-                return False
+            self.updated.pop(session, None)
+            failures = min(self.failures.get(session, 0) + 1, 6)
+            self.failures[session] = failures
+            self.retry_at[session] = time.monotonic() + 2**failures
+            return False
+        finally:
+            self.inflight.pop(session, None)
+
+    async def close(self):
+        tasks = list(self.inflight.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def run(self):
         while True:
             await asyncio.gather(
                 *(
                     self.refresh(s)
-                    for s in self.locks
+                    for s in self.sessions
                     if time.monotonic() - self.updated.get(s, float("-inf"))
                     >= self.interval
                 )

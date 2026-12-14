@@ -45,11 +45,36 @@ async def exercise(bridge, receiver, source):
             headers = {"Accept-Language": language} if language else {}
             if check_locales:
                 cases = (
-                    ("", "en", "Authorize selection", "Select at least one valid criterion"),
-                    ("fr-CA,de;q=0.8", "en", "Authorize selection", "Select at least one valid criterion"),
-                    ("fr, en-GB;q=0.5, es-PE;q=0.9", "es", "Autorizar selección", "Selecciona al menos un criterio válido"),
-                    ("es;q=0, en-US;q=0.4", "en", "Authorize selection", "Select at least one valid criterion"),
-                    ("es-PE,en;q=0.9", "es", "Autorizar selección", "Selecciona al menos un criterio válido"),
+                    (
+                        "",
+                        "en",
+                        "Authorize selection",
+                        "Select at least one valid criterion",
+                    ),
+                    (
+                        "fr-CA,de;q=0.8",
+                        "en",
+                        "Authorize selection",
+                        "Select at least one valid criterion",
+                    ),
+                    (
+                        "fr, en-GB;q=0.5, es-PE;q=0.9",
+                        "es",
+                        "Autorizar selección",
+                        "Selecciona al menos un criterio válido",
+                    ),
+                    (
+                        "es;q=0, en-US;q=0.4",
+                        "en",
+                        "Authorize selection",
+                        "Select at least one valid criterion",
+                    ),
+                    (
+                        "es-PE,en;q=0.9",
+                        "es",
+                        "Autorizar selección",
+                        "Selecciona al menos un criterio válido",
+                    ),
                 )
                 for preferred, expected, submit, error in cases:
                     preference = {"Accept-Language": preferred} if preferred else {}
@@ -58,7 +83,9 @@ async def exercise(bridge, receiver, source):
                     assert form.headers["Content-Language"] == expected
                     assert form.headers["Vary"] == "Accept-Language"
                     assert form.headers["Cache-Control"] == "no-store"
-                    assert f'<html lang="{expected}">' in form.text and submit in form.text
+                    assert (
+                        f'<html lang="{expected}">' in form.text and submit in form.text
+                    )
                     for session in SESSIONS:
                         for field in ("all", "chat", "label", "prefix"):
                             assert f'name="{field}:{session}"' in form.text
@@ -69,7 +96,9 @@ async def exercise(bridge, receiver, source):
                     assert invalid.headers["Content-Language"] == expected
                     assert invalid.headers["Cache-Control"] == "no-store"
                     assert error in invalid.text
-                print("OK bilingual consent, browser language priority, fallback, and validation")
+                print(
+                    "OK bilingual consent, browser language priority, fallback, and validation"
+                )
             form = await c.get(consent, headers=headers)
             assert form.status_code == 200 and all(x in form.text for x in SESSIONS)
             assert (
@@ -123,7 +152,9 @@ async def exercise(bridge, receiver, source):
             "authorization": "Bearer " + token,
             "accept": "application/json, text/event-stream",
         }
-        print("OK OAuth discovery, PKCE, invalid tokens, and single-use authorization codes")
+        print(
+            "OK OAuth discovery, PKCE, invalid tokens, and single-use authorization codes"
+        )
         async with httpx.AsyncClient(headers=headers, trust_env=False) as client:
             async with streamable_http_client(RESOURCE, http_client=client) as (
                 r,
@@ -432,4 +463,81 @@ async def exercise(bridge, receiver, source):
         print(
             "OK paginated MCP inventory, signed webhooks, fail-closed partial outages, and periodic recovery"
         )
-        print("OK idempotent cancellation, expiration, and permission revoked between attempts")
+        print(
+            "OK idempotent cancellation, expiration, and permission revoked between attempts"
+        )
+
+        oversized = await c.post(
+            RESOURCE,
+            headers={**headers, "Content-Type": "application/json"},
+            content=b" " * 262145,
+        )
+        assert oversized.status_code == 413
+        for method in ("notifications/initialized", "notifications/cancelled"):
+            notification = await c.post(
+                RESOURCE, headers=headers, json={"jsonrpc": "2.0", "method": method}
+            )
+            assert notification.status_code == 202 and not notification.content
+
+        # A refresh in flight serves the previous snapshot and shares one upstream request.
+        snapshot = bridge.inventory.snapshot
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def pause_snapshot(session):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            await release.wait()
+            return await snapshot(session)
+
+        bridge.inventory.snapshot = pause_snapshot
+        refresh = asyncio.create_task(bridge.inventory.refresh(SESSION))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert await can_read(SESSION, "otro@g.us", token)
+            assert (
+                await asyncio.wait_for(hook("known-during-refresh", "otro@g.us"), 0.5)
+                == 204
+            )
+            shared = [
+                asyncio.create_task(bridge.inventory.refresh(SESSION)) for _ in range(6)
+            ]
+            await asyncio.sleep(0)
+            assert calls == 1
+        finally:
+            release.set()
+        assert all(await asyncio.gather(refresh, *shared))
+        assert calls == 1
+        bridge.inventory.snapshot = snapshot
+
+        # A slow receiver cannot block the WAHA webhook request path.
+        live = await subscribe()
+        receiver.delivery_gate = asyncio.Event()
+        try:
+            assert await hook("slow") == 204
+            await asyncio.wait_for(receiver.delivery_entered.wait(), 2)
+            assert await asyncio.wait_for(hook("while-slow"), 0.5) == 204
+            receiver.gone_next = True
+        finally:
+            receiver.delivery_gate.set()
+            receiver.delivery_gate = None
+        async with asyncio.timeout(3):
+            while bridge.db.execute(
+                "SELECT 1 FROM subs WHERE id=?", (live["id"],)
+            ).fetchone():
+                await asyncio.sleep(0.02)
+            while bridge.db.execute(
+                "SELECT 1 FROM jobs WHERE sub=?", (live["id"],)
+            ).fetchone():
+                await asyncio.sleep(0.02)
+        with bridge.db:
+            bridge.db.execute("INSERT INTO seen(id,received) VALUES('expired-test',0)")
+        async with asyncio.timeout(3):
+            while bridge.db.execute(
+                "SELECT 1 FROM seen WHERE id='expired-test'"
+            ).fetchone():
+                await asyncio.sleep(0.02)
+        print(
+            "OK shared refresh, live reads and ingestion, slow receiver, HTTP 410/413, notifications, and deduplication retention"
+        )
