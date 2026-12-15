@@ -482,9 +482,11 @@ async def exercise(bridge, receiver, source, identity):
         print(
             "OK subscription, signed challenge, restricted destination, renewal, WAHA signatures, filtering, retries, and deduplication"
         )
-        stop = {**p, "delivery": {"mode": "webhook", "url": CALLBACK}}
-        for _ in range(2):
-            assert (await rpc("events/unsubscribe", stop))["result"] == {}
+        stop = {**p, "delivery": {"url": CALLBACK}}
+        assert "error" in await rpc("events/subscribe", stop)
+        assert (await rpc("events/unsubscribe", stop))["result"] == {}
+        stop["delivery"]["mode"] = "webhook"
+        assert (await rpc("events/unsubscribe", stop))["result"] == {}
         assert await hook("after-stop") == 204
         bridge.ttl = 0.12
         await subscribe()

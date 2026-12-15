@@ -54,3 +54,8 @@ Compose starts only `staging.py`. The image excludes the synthetic OAuth server 
 The official `chats-get-message` tool supports exact `messageId` lookup. This pass keeps the existing paginated reader and an event that carries IDs. The first test can validate the event path independently. Add exact lookup after checking that the selected WAHA engine returns an ID accepted by that tool with the existing chat authorization and media restrictions.
 
 [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) · [Pinned WAHA chat tool implementation](https://github.com/devlikeapro/waha/blob/985aa2de9cadd2eb9320418b669da98ed69fba30/src/apps/mcp/tools/chats.tools.ts)
+
+
+## Hermes compatibility
+
+A Hermes-side run against the merged lab verified read calls, subscription renewal, and signed delivery with the Hermes client stack. The staging bridge accepts both URL-only unsubscribe requests and requests that include the delivery mode. To test Hermes against staging, configure its own OAuth client registration and verified HTTPS callback origin, start the receiver, and repeat the read, subscribe, inbound event, and unsubscribe checks above. One staging deployment pins one OAuth client and one test identity. Use separate deployments for client-by-client tests until explicit grants for multiple clients are configured. Check the client-specific discovery and error contracts before enabling simultaneous use.

@@ -432,7 +432,9 @@ class Bridge:
         )
         require(isinstance(session, str))
         chat, rule = self.selector(args)
-        require(isinstance(d, dict) and d.get("mode") == "webhook")
+        require(isinstance(d, dict))
+        if method == "events/subscribe":
+            require(d.get("mode") == "webhook")
         callback = d.get("url")
         if not (
             self.staging.allows_callback(callback)
