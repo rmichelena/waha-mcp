@@ -48,7 +48,7 @@ class Staging:
     issuer: str
     introspection: str
     introspection_auth: tuple[str, str]
-    client_id: str
+    client_ids: frozenset[str]
     subject: str
     session: str
     chat: str
@@ -89,16 +89,19 @@ class Staging:
         identity = [
             os.environ[k].strip()
             for k in (
-                "OAUTH_CHATGPT_CLIENT_ID",
                 "OAUTH_TEST_SUBJECT",
                 "WAHA_SESSION",
                 "WAHA_CHAT_ID",
             )
         ]
+        configured_clients = os.environ.get(
+            "OAUTH_MCP_CLIENT_IDS", os.environ.get("OAUTH_CHATGPT_CLIENT_ID", "")
+        )
+        client_ids = frozenset(value.strip() for value in configured_clients.split(","))
         client = os.environ["OAUTH_INTROSPECTION_CLIENT_ID"].strip()
-        if not all(identity) or not client:
+        if "" in client_ids or not all(identity) or not client:
             raise ValueError(
-                "Staging requires one explicit OAuth client, subject, WAHA session, and chat"
+                "Staging requires explicit OAuth client IDs, one subject, one WAHA session, and one chat"
             )
         auth = quote_plus(client), quote_plus(secret("OAUTH_INTROSPECTION_SECRET_FILE"))
         return cls(
@@ -107,6 +110,7 @@ class Staging:
             issuer,
             introspection,
             auth,
+            client_ids,
             *identity,
             frozenset(v.hostname for v in callback_origins),
         )
