@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!requirements.txt
+!bridge.py
+!inventory.py
+!staging.py
+!staging_callback.py
