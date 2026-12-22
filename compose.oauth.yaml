@@ -1,0 +1,27 @@
+services:
+  waha-oauth:
+    image: quay.io/keycloak/keycloak:26.8.4
+    command: ["start", "--import-realm"]
+    environment:
+      KC_HOSTNAME: ${PILOT_OAUTH_PUBLIC_ORIGIN:?Set the HTTPS origin of the pilot issuer}
+      KC_PROXY_HEADERS: xforwarded
+      KC_PROXY_TRUSTED_ADDRESSES: ${PILOT_OAUTH_PROXY_ADDRESSES:?Set the trusted staging proxy IP or CIDR}
+      KC_HTTP_ENABLED: "true"
+      KC_HTTP_PORT: "8780"
+      KC_DB: dev-file
+      KC_CACHE: local
+    volumes:
+      - pilot-oauth-state:/opt/keycloak/data
+      - type: bind
+        source: ./secrets/waha-pilot-realm.json
+        target: /opt/keycloak/data/import/waha-pilot-realm.json
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [proxy]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+volumes:
+  pilot-oauth-state:

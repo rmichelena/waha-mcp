@@ -16,6 +16,8 @@ Staging grants are scoped to the configured issuer, subject, session and chat. E
 
 ## Configure the issuer
 
+For the GitHub-backed Keycloak option, follow the [pilot login runbook](github-oauth-pilot.md).
+
 1. Choose the OAuth registration supported by your workspace and issuer. Prefer CIMD when available. Otherwise use DCR or a pre-registered client where supported. Configure authorization code with PKCE S256 and copy the **exact** redirect URI from the ChatGPT MCP server management page into the issuer allowlist. The page provides the stable URI where issuer identification is supported, or the callback-specific URI otherwise.
 2. For Hermes, register its own OAuth client and the loopback redirect supported by that installation. Configure PKCE and token refresh in the issuer according to the client configuration. Put the allowed client IDs in comma-separated `OAUTH_MCP_CLIENT_IDS`. A single ID is enough for the first test. The earlier `OAUTH_CHATGPT_CLIENT_ID` remains a single-client fallback. Both clients must introspect to the same configured test subject. For pairwise subjects that differ, run separate deployments with their respective subject and client.
 3. Bind the access token to the exact `PUBLIC_MCP_URL` audience, including `/mcp`. Carry the OAuth `resource` parameter through authorization and token exchange. Publish authorization server metadata with the exact issuer URL. When using the stable redirect with issuer identification, advertise and return the RFC 9207 `iss` parameter as specified.
